@@ -41,7 +41,7 @@ go tool pprof -alloc_space mem.out
 
 ## Native measurements
 
-Use the intrinsics compiler to build locally, then run the executable on real Linux 6.18+. Remote hosts need the executable only.
+Build locally with standard Go 1.27 or later, then run the executable on Linux 6.18 or later. Remote hosts need only the executable.
 
 ```bash
 go test -c -o /tmp/zh2-native.test ./urex

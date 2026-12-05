@@ -1,0 +1,32 @@
+name: Module consumer
+
+on:
+  workflow_dispatch:
+    inputs:
+      module_version:
+        description: Exact published zh2 version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  consume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODULE_VERSION: ${{ inputs.module_version }}
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Run portable consumer
+        run: bash .github/check-consumer.sh core "$MODULE_VERSION"
+      - name: Run native binding consumer
+        run: bash .github/check-consumer.sh native "$MODULE_VERSION"

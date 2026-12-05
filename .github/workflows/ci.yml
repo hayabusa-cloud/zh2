@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+  GOPROXY: ${{ vars.GOPROXY || 'https://proxy.golang.org,direct' }}
+
+defaults:
+  run:
+    working-directory: zh2
+
+jobs:
+  portable:
+    name: Portable core on Go ${{ matrix.go-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        go-version: ['1.27.x', 'stable']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: zh2
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache-dependency-path: zh2/go.sum
+      - name: Test and cross-compile the portable core
+        run: |
+          go version
+          go test -timeout 120s -count=1 .
+          GOOS=windows GOARCH=amd64 go build .
+          GOOS=darwin GOARCH=arm64 go build .
+
+  build:
+    name: Native checks and test binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: zh2
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: zh2/go.sum
+      - name: Formatting, module closure and vet
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          go vet ./...
+      - name: Build test executables and cross-compile
+        run: |
+          mkdir -p "$RUNNER_TEMP/zh2-tests/normal" "$RUNNER_TEMP/zh2-tests/race"
+          go test -c -o "$RUNNER_TEMP/zh2-tests/normal/" ./...
+          go test -race -c -o "$RUNNER_TEMP/zh2-tests/race/" ./...
+          for architecture in amd64 arm64 riscv64 loong64; do
+            GOOS=linux GOARCH="$architecture" CGO_ENABLED=0 go build ./...
+          done
+          go version > "$RUNNER_TEMP/zh2-tests/compiler.txt"
+          go list -m all > "$RUNNER_TEMP/zh2-tests/modules.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zh2-test-binaries
+          path: ${{ runner.temp }}/zh2-tests/
+          if-no-files-found: error
+
+  kernel:
+    name: Native Linux normal and race tests
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zh2-test-binaries
+          path: ${{ runner.temp }}/zh2-tests
+      - name: Validate kernel and run every test
+        working-directory: ${{ runner.temp }}/zh2-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srmo
+          IFS=. read -r major minor _ <<< "$(uname -r)"
+          if (( major < 6 || (major == 6 && minor < 18) )); then
+            echo 'Native tests require Linux 6.18 or later.' >&2
+            exit 1
+          fi
+          cat compiler.txt
+          for required in {normal,race}/{zh2,urex}.test; do
+            if [[ ! -f "$required" ]]; then
+              echo "Missing required test binary $required" >&2
+              exit 1
+            fi
+          done
+          for binary in {normal,race}/*.test; do
+            chmod u+x "$binary"
+            "$binary" -test.timeout=120s -test.v | tee "$binary.log"
+            if grep -q -- '--- SKIP:' "$binary.log"; then
+              echo 'A required native test was skipped.'
+              exit 1
+            fi
+          done
