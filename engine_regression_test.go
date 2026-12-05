@@ -1,0 +1,592 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zh2_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/iox"
+	"code.hybscloud.com/zh2"
+)
+
+func wire(typ, flags uint8, id uint32, p []byte) []byte {
+	b := make([]byte, 9+len(p))
+	zh2.EncodeFrame(b, typ, flags, id, p)
+	return b
+}
+
+func fieldsWire(id uint32, flags uint8, fields []zh2.Header) []byte {
+	e := zh2.NewHpackEncoder(4096)
+	return wire(zh2.FrameHeaders, flags, id, e.Encode(nil, fields))
+}
+
+func input(t testing.TB, c *zh2.Conn, p []byte) error {
+	t.Helper()
+	for len(p) > 0 {
+		n, err := c.Input(p, 2)
+		if n < 0 || n > len(p) {
+			t.Fatal("invalid input count")
+		}
+		p = p[n:]
+		if err != nil && err != iox.ErrWouldBlock && err != iox.ErrMore {
+			return err
+		}
+		if n == 0 {
+			t.Fatal("input made no progress")
+		}
+	}
+	return nil
+}
+
+func outputs(t testing.TB, c *zh2.Conn) []zh2.Frame {
+	t.Helper()
+	var frames []zh2.Frame
+	for range 1000 {
+		o, err := c.NextOutput()
+		if err == iox.ErrWouldBlock || err == zh2.ErrClosed {
+			return frames
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		ready, err := o.Ready()
+		if err != nil || !ready {
+			if err := o.Discard(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		p := append([]byte(nil), o.Bytes()...)
+		if !bytes.Equal(p, []byte(zh2.ClientPreface)) {
+			f, _, err := zh2.ParseFrame(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames = append(frames, f)
+		}
+		if err = o.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		if err = o.Advance(len(p), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("output did not quiesce")
+	return nil
+}
+
+func rawServer(t testing.TB, opts zh2.Options) *zh2.Conn {
+	t.Helper()
+	c := core(t, zh2.ServerRole, opts)
+	if err := input(t, c, append([]byte(zh2.ClientPreface), wire(zh2.FrameSettings, 0, 0, nil)...)); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if err := input(t, c, wire(zh2.FrameSettings, zh2.FlagACK, 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestCoreWireErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		typ, flags uint8
+		id         uint32
+		data       []byte
+		code       uint32
+	}{
+		{"settings-stream", zh2.FrameSettings, zh2.FlagACK, 1, nil, zh2.ErrCodeProtocolError},
+		{"settings-length", zh2.FrameSettings, 0, 0, []byte{0}, zh2.ErrCodeFrameSizeError},
+		{"settings-ack-data", zh2.FrameSettings, zh2.FlagACK, 0, []byte{0}, zh2.ErrCodeFrameSizeError},
+		{"settings-extra-ack", zh2.FrameSettings, zh2.FlagACK, 0, nil, zh2.ErrCodeProtocolError},
+		{"data-idle", zh2.FrameData, 0, 1, nil, zh2.ErrCodeProtocolError},
+		{"data-zero", zh2.FrameData, 0, 0, nil, zh2.ErrCodeProtocolError},
+		{"data-even", zh2.FrameData, 0, 2, nil, zh2.ErrCodeProtocolError},
+		{"window-idle", zh2.FrameWindowUpdate, 0, 1, []byte{0, 0, 0, 1}, zh2.ErrCodeProtocolError},
+		{"window-short", zh2.FrameWindowUpdate, 0, 0, nil, zh2.ErrCodeFrameSizeError},
+		{"window-zero", zh2.FrameWindowUpdate, 0, 0, []byte{0, 0, 0, 0}, zh2.ErrCodeProtocolError},
+		{"reset-idle", zh2.FrameRSTStream, 0, 1, []byte{0, 0, 0, 0}, zh2.ErrCodeProtocolError},
+		{"reset-even", zh2.FrameRSTStream, 0, 2, []byte{0, 0, 0, 0}, zh2.ErrCodeProtocolError},
+		{"reset-zero", zh2.FrameRSTStream, 0, 0, []byte{0, 0, 0, 0}, zh2.ErrCodeProtocolError},
+		{"reset-short", zh2.FrameRSTStream, 0, 1, nil, zh2.ErrCodeFrameSizeError},
+		{"ping-short", zh2.FramePing, 0, 0, nil, zh2.ErrCodeFrameSizeError},
+		{"ping-stream", zh2.FramePing, 0, 1, make([]byte, 8), zh2.ErrCodeProtocolError},
+		{"goaway-short", zh2.FrameGoAway, 0, 0, nil, zh2.ErrCodeFrameSizeError},
+		{"goaway-stream", zh2.FrameGoAway, 0, 1, make([]byte, 8), zh2.ErrCodeProtocolError},
+		{"priority-zero", zh2.FramePriority, 0, 0, make([]byte, 5), zh2.ErrCodeProtocolError},
+		{"push", zh2.FramePushPromise, 0, 1, nil, zh2.ErrCodeProtocolError},
+		{"headers-even", zh2.FrameHeaders, zh2.FlagEndHeaders, 2, nil, zh2.ErrCodeProtocolError},
+		{"headers-zero", zh2.FrameHeaders, zh2.FlagEndHeaders, 0, nil, zh2.ErrCodeProtocolError},
+		{"headers-priority-short", zh2.FrameHeaders, zh2.FlagPriority, 1, []byte{0}, zh2.ErrCodeFrameSizeError},
+		{"continuation-idle", zh2.FrameContinuation, zh2.FlagEndHeaders, 1, nil, zh2.ErrCodeProtocolError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := rawServer(t, zh2.Options{})
+			if err := input(t, c, wire(tc.typ, tc.flags, tc.id, tc.data)); err == nil {
+				t.Fatal("accepted malformed frame")
+			}
+			frames := outputs(t, c)
+			if len(frames) != 1 || frames[0].Type != zh2.FrameGoAway || binary.BigEndian.Uint32(frames[0].Payload[4:]) != tc.code {
+				t.Fatalf("output=%+v", frames)
+			}
+			if !c.Closed() {
+				t.Fatal("fatal GOAWAY did not close")
+			}
+		})
+	}
+}
+
+func TestCoreHeaderValidationAndHPACKSync(t *testing.T) {
+	for _, bad := range [][]zh2.Header{
+		{{Name: ":method", Value: ""}, {Name: ":scheme", Value: "http"}, {Name: ":path", Value: "/"}, {Name: ":authority", Value: "localhost"}},
+		{{Name: ":method", Value: "CONNECT"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}},
+		{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}},
+		append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "Bad", Value: "x"}),
+		append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "bad/name", Value: "x"}),
+		append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "x", Value: "\r"}),
+		append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "connection", Value: "close"}),
+		append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "content-length", Value: "1"}),
+		append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "host", Value: "elsewhere"}),
+	} {
+		calls := 0
+		c := rawServer(t, zh2.Options{OnHeaders: func(zh2.StreamRef, []zh2.Header, bool) { calls++ }})
+		e := zh2.NewHpackEncoder(4096)
+		if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 1, e.Encode(nil, bad))); err != nil {
+			t.Fatal(err)
+		}
+		frames := outputs(t, c)
+		if calls != 0 || len(frames) != 1 || frames[0].Type != zh2.FrameRSTStream {
+			t.Fatalf("bad fields delivered: %+v", bad)
+		}
+		if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders, 3, e.Encode(nil, requestFields))); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatal("HPACK state lost after rejected stream")
+		}
+	}
+}
+
+func TestCoreHeadersContinuationAndPartialReset(t *testing.T) {
+	var serverStream zh2.StreamRef
+	var delivered int
+	server := core(t, zh2.ServerRole, zh2.Options{HeaderBytes: 65536, HeaderBlockBytes: 131072, OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { serverStream = s; delivered++ }})
+	client := core(t, zh2.ClientRole, zh2.Options{HeaderBytes: 65536, HeaderBlockBytes: 131072})
+	pump(t, client, server, 20000)
+	fields := append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "x-large", Value: strings.Repeat("a", 40000)})
+	s, ticket, err := client.Request(fields, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := client.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, _ := zh2.ParseFrame(o.Bytes())
+	if !first.HasFlag(zh2.FlagEndStream) || first.HasFlag(zh2.FlagEndHeaders) {
+		t.Fatal("incorrect initial flags")
+	}
+	if err = o.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	if err = input(t, server, o.Bytes()[:5]); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.Advance(5, nil); err != iox.ErrWouldBlock {
+		t.Fatal(err)
+	}
+	if result, _ := ticket.Observe(); result.Done || result.WireWritten != 5 {
+		t.Fatalf("premature completion: %+v", result)
+	}
+	// END_STREAM is on the admitted HEADERS even while CONTINUATION and
+	// the command ticket are outstanding. The send window has already retired.
+	if err := input(t, client, wire(zh2.FrameWindowUpdate, 0, s.ID(), []byte{127, 255, 255, 255})); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Valid() {
+		t.Fatal("late stream credit reset a half-closed sender")
+	}
+	if err = s.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	pump(t, client, server, 11)
+	if result, _ := ticket.Observe(); !result.Done || result.Err != zh2.ErrStreamReset || result.WireWritten < 40000 {
+		t.Fatalf("lost residual: %+v", result)
+	}
+	if delivered != 1 || serverStream.Valid() {
+		t.Fatal("field block or reset not delivered")
+	}
+	if err = ticket.Return(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = client.Request(requestFields, true); err != nil {
+		t.Fatal(err)
+	}
+	pump(t, client, server, 20000)
+	if delivered != 2 {
+		t.Fatal("subsequent compression failed")
+	}
+}
+
+func TestCoreOverlappingFieldSections(t *testing.T) {
+	values := [3]string{strings.Repeat("a", 40000), strings.Repeat("b", 43000), strings.Repeat("c", 47000)}
+	opts := zh2.Options{HeaderBytes: 65536, HeaderBlockBytes: 131072, OnComplete: returning(t)}
+	var initial zh2.StreamRef
+	var requests, replies int
+	opts.OnHeaders = func(s zh2.StreamRef, h []zh2.Header, end bool) {
+		if s.ID() == 1 {
+			initial = s
+			return
+		}
+		if requests >= 2 || s.ID() != uint32(3+2*requests) || !end || h[len(h)-1].Value != values[requests] {
+			t.Fatal("queued request lost its field section")
+		}
+		requests++
+	}
+	server := core(t, zh2.ServerRole, opts)
+	opts.OnHeaders = func(s zh2.StreamRef, h []zh2.Header, end bool) {
+		if s.ID() != 1 || !end || h[len(h)-1].Value != values[2] {
+			t.Fatal("incoming response lost its field section")
+		}
+		replies++
+	}
+	client := core(t, zh2.ClientRole, opts)
+	if _, _, err := client.Request(requestFields, true); err != nil {
+		t.Fatal(err)
+	}
+	pump(t, client, server, 20000)
+	for _, v := range values[:2] {
+		fields := append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "x-field", Value: v})
+		if _, _, err := client.Request(fields, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := initial.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}, {Name: "x-field", Value: values[2]}}, true); err != nil {
+		t.Fatal(err)
+	}
+	// Each receiver now holds the first fragment of its incoming field section
+	// while the local encoder still owes a CONTINUATION in the other direction.
+	if !transfer(t, client, server, 20000) || !transfer(t, server, client, 20000) || requests != 0 || replies != 0 {
+		t.Fatal("expected two unfinished field sections")
+	}
+	pump(t, client, server, 127)
+	if requests != 2 || replies != 1 {
+		t.Fatalf("requests=%d replies=%d", requests, replies)
+	}
+}
+
+func TestCoreFullWindowDataLoan(t *testing.T) {
+	const window = zh2.DefaultInitialWindowSize
+	var loan zh2.DataLoan
+	c := rawServer(t, zh2.Options{MaxFrameSize: 2 * (window + 1), Loans: 1, OnData: func(_ zh2.StreamRef, d zh2.DataChunk, _ bool) {
+		var err error
+		loan, err = d.Retain()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}})
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, window)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	if err := input(t, c, wire(zh2.FrameData, 0, 1, payload)); err != nil {
+		t.Fatal(err)
+	}
+	// A non-DATA frame may use more storage while the entire DATA window is held.
+	if err := input(t, c, wire(0xf0, 0, 0, make([]byte, window+1024))); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(loan.Bytes(), payload) {
+		t.Fatal("full-window DATA loan was truncated or overwritten")
+	}
+	if err := loan.Return(); err != nil {
+		t.Fatal(err)
+	}
+	updates := outputs(t, c)
+	if len(updates) != 2 {
+		t.Fatalf("got %d credit updates", len(updates))
+	}
+	for i, f := range updates {
+		if f.Type != zh2.FrameWindowUpdate || f.StreamID != uint32(i) || binary.BigEndian.Uint32(f.Payload) != window {
+			t.Fatalf("unexpected credit update %+v", f)
+		}
+	}
+	payload[0] = 16
+	if err := input(t, c, wire(zh2.FrameData, zh2.FlagPadded, 1, payload)); err != nil {
+		t.Fatal(err)
+	}
+	c.Abort(nil)
+	if c.Retired() || !bytes.Equal(loan.Bytes(), payload[1:window-16]) {
+		t.Fatal("parent closure lost padded DATA")
+	}
+	if err := loan.Return(); err != nil || !c.Retired() {
+		t.Fatal("return did not settle the connection", err)
+	}
+}
+
+func TestCorePartialDataFailureCounts(t *testing.T) {
+	client, server := core(t, zh2.ClientRole, zh2.Options{}), core(t, zh2.ServerRole, zh2.Options{})
+	s, h, err := client.Request(requestFields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pump(t, client, server, 20000)
+	_ = h.Return()
+	ticket, err := s.SendData([]byte("payload"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _ := client.NextOutput()
+	_ = o.Accept()
+	failure := errors.New("write failed")
+	if err = o.Advance(12, failure); err != failure {
+		t.Fatal(err)
+	}
+	r, ok := ticket.Observe()
+	if !ok || !r.Done || !r.Released || r.Written != 3 || r.WireWritten != 12 || r.Err != failure {
+		t.Fatalf("result=%+v", r)
+	}
+	_ = ticket.Return()
+	if !client.Retired() {
+		t.Fatal("not retired")
+	}
+}
+
+func TestCorePreparedDataSettingsReduction(t *testing.T) {
+	client := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
+	server := core(t, zh2.ServerRole, zh2.Options{})
+	s, _, _ := client.Request(requestFields, false)
+	pump(t, client, server, 20000)
+	if _, err := s.SendData([]byte("12345678"), false); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := client.NextOutput()
+	setting := []byte{0, byte(zh2.SettingsInitialWindowSize), 0, 0, 0, 0}
+	if err := input(t, client, wire(zh2.FrameSettings, 0, 0, setting)); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := o.Ready(); ready || err != nil {
+		t.Fatalf("ready=%v err=%v", ready, err)
+	}
+	if err := o.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	frames := outputs(t, client)
+	if len(frames) != 1 || frames[0].Type != zh2.FrameSettings || !frames[0].HasFlag(zh2.FlagACK) {
+		t.Fatal("blocked DATA suppressed control")
+	}
+	if err := input(t, client, wire(zh2.FrameWindowUpdate, 0, s.ID(), []byte{0, 0, 0, 8})); err != nil {
+		t.Fatal(err)
+	}
+	frames = outputs(t, client)
+	if len(frames) != 1 || string(frames[0].Payload) != "12345678" {
+		t.Fatal("reservation not restored")
+	}
+}
+
+func TestCoreCloseDoesNotSucceedUnsentCommands(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		wakes, completed := 0, 0
+		c := core(t, zh2.ClientRole, zh2.Options{Wake: func() { wakes++ }, OnComplete: func(zh2.Ticket) { completed++ }})
+		_, ticket, _ := c.Request(requestFields, true)
+		if revoke {
+			before := wakes
+			c.Revoke(nil)
+			if wakes != before || completed != 0 {
+				t.Fatal("Revoke invoked callbacks")
+			}
+		}
+		c.Abort(nil)
+		if r, _ := ticket.Observe(); !r.Done || r.Err != zh2.ErrClosed {
+			t.Fatalf("result=%+v", r)
+		}
+		if completed != 1 {
+			t.Fatal("completion count")
+		}
+	}
+}
+
+func TestCoreCallbackPinsAndRetainedReset(t *testing.T) {
+	var loan zh2.DataLoan
+	var last zh2.StreamRef
+	c := rawServer(t, zh2.Options{Streams: 1, OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { last = s }, OnData: func(s zh2.StreamRef, d zh2.DataChunk, _ bool) {
+		if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+			t.Fatal(err)
+		}
+		if !s.Valid() {
+			t.Fatal("stream expired inside its DATA callback")
+		}
+		var err error
+		loan, err = d.Retain()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}})
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	if err := input(t, c, wire(zh2.FrameData, 0, 1, []byte("owned"))); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if err := input(t, c, fieldsWire(3, zh2.FlagEndHeaders, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	frames := outputs(t, c)
+	if len(frames) != 0 || last.ID() != 3 || string(loan.Bytes()) != "owned" {
+		t.Fatalf("after stream reuse: frames=%v last=%d loan=%q", frames, last.ID(), loan.Bytes())
+	}
+	if err := loan.Return(); err != nil {
+		t.Fatal(err)
+	}
+	if !last.Valid() {
+		t.Fatal("returning the old loan invalidated the new stream")
+	}
+}
+
+func TestCoreCommandCapacityAndGuardOrder(t *testing.T) {
+	denied := errors.New("command denied")
+	reject := false
+	guardCalls := 0
+	c := core(t, zh2.ClientRole, zh2.Options{Streams: 1, Commands: 1, Check: func(zh2.Event) error {
+		if reject {
+			guardCalls++
+			return denied
+		}
+		return nil
+	}})
+	s, held, err := c.Request(requestFields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	reject = true
+	if _, _, err := c.Request(requestFields, true); err != iox.ErrWouldBlock {
+		t.Fatalf("request with a held ticket: %v", err)
+	}
+	if _, err := s.SendHeaders(nil, true); err != iox.ErrWouldBlock || guardCalls != 0 {
+		t.Fatalf("trailers with a held ticket: err=%v guard calls=%d", err, guardCalls)
+	}
+	if _, err := s.SendData(nil, false); err != denied || guardCalls != 1 {
+		t.Fatalf("DATA with a held ticket: err=%v guard calls=%d", err, guardCalls)
+	}
+	if err := held.Return(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendHeaders(nil, true); err != denied {
+		t.Fatalf("trailers with command capacity: %v", err)
+	}
+	if _, _, err := c.Request(requestFields, true); err != denied {
+		t.Fatalf("request with command capacity: %v", err)
+	}
+	reject = false
+	if _, _, err := c.Request(requestFields, true); err != iox.ErrWouldBlock {
+		t.Fatalf("request without stream capacity: %v", err)
+	}
+	trailers, err := s.SendHeaders(nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if err := trailers.Return(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if next, _, err := c.Request(requestFields, true); err != nil || next.ID() != 3 {
+		t.Fatalf("request after stream reuse: stream=%d err=%v", next.ID(), err)
+	}
+}
+
+func TestCoreGuardAtActualEdges(t *testing.T) {
+	deny := errors.New("denied")
+	blocked := zh2.RequestFrontier
+	c := core(t, zh2.ClientRole, zh2.Options{Check: func(e zh2.Event) error {
+		if e.Frontier == blocked {
+			return deny
+		}
+		return nil
+	}})
+	if _, _, err := c.Request(requestFields, true); err != deny {
+		t.Fatal(err)
+	}
+	blocked = zh2.ReceiveDataFrontier
+	s, ticket, err := c.Request(requestFields, false)
+	if err != nil || s.ID() != 1 {
+		t.Fatal("rejection consumed stream ID")
+	}
+	outputs(t, c)
+	_ = ticket.Return()
+	blocked = zh2.SendDataFrontier
+	if _, err = s.SendData([]byte("secret"), false); err != deny {
+		t.Fatal(err)
+	}
+	blocked = zh2.ReceiveDataFrontier
+	ticket, err = s.SendData([]byte("secret"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _ := c.NextOutput()
+	blocked = zh2.ResumeFrontier
+	if _, err = o.Ready(); err != deny {
+		t.Fatal(err)
+	}
+	if err = o.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := ticket.Observe(); !r.Done || r.Err != deny || r.Written != 0 {
+		t.Fatalf("result=%+v", r)
+	}
+}
+
+func TestHuffmanRejectsEOSAndLongInvalidSuffix(t *testing.T) {
+	for _, p := range [][]byte{{0xff, 0xff, 0xff, 0xff}, bytes.Repeat([]byte{0xff}, 256), {0xff}, {0x00}} {
+		if _, err := zh2.HuffmanDecode(nil, p); err == nil {
+			t.Fatalf("accepted %x", p)
+		}
+	}
+	p := make([]byte, 256)
+	for i := range p {
+		p[i] = byte(i)
+	}
+	decoded, err := zh2.HuffmanDecode(nil, zh2.HuffmanEncode(nil, p))
+	if err != nil || !bytes.Equal(decoded, p) {
+		t.Fatal("alphabet round trip", err)
+	}
+}
+
+func TestCoreDrainPreservesAcceptedUnopenedRequests(t *testing.T) {
+	seen := 0
+	server := core(t, zh2.ServerRole, zh2.Options{OnComplete: returning(t), OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+		seen++
+		if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	client := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
+	for range 3 {
+		if _, _, err := client.Request(requestFields, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.Drain(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	pump(t, client, server, 7)
+	if seen != 3 || !client.Drained() || !server.Drained() {
+		t.Fatalf("accepted=%d client=%v server=%v", seen, client.Drained(), server.Drained())
+	}
+}

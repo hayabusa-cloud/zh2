@@ -1,0 +1,64 @@
+# Measuring performance
+
+Measure on the compiler, kernel, CPU and workload you intend to deploy. Separate cold provisioning, provisioned protocol execution, native I/O, and allocating convenience codecs. Record Go version, kernel, architecture, CPU, relevant settings and the selected module graph.
+
+## Core and direct codec measurements
+
+```bash
+go test -timeout 120s -run '^TestCore(Provisioned|Connect)Allocations$' .
+go test -timeout 120s -run '^$' -bench 'Benchmark(CoreExchange|FrameEncodeDirect)$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreRequestAdmission(AfterBurst)?$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldTickets$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldLoans$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreBlockedOutput$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkHpackFieldReuse$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 .
+```
+
+The CoreProvisioned and CoreConnect allocation tests measure the first exchange and then the total across 100 reused exchanges on one scheduler processor. A single allocation in either interval fails the check.
+
+CoreExchange includes startup, repeated requests, literal HPACK fields, copied response DATA, retention/return and connection reuse. FrameEncodeDirect compares the standalone encoder with a direct implementation of the same frame and copy. It establishes no cost equivalence for the connection engine or a distributed application.
+
+CoreRequestAdmission measures request admission, local reset before the first HEADERS and ticket return on a provisioned client. It compares sparse pools of 32 and 4,096 slots with the default peer limit, and a 4,096-slot pool with an advertised limit of 100. A separate case times refusal while one queued request occupies a peer limit of one.
+
+CoreRequestAdmissionAfterBurst measures the same refusal after a client has filled 512 slots and retired all but the last. The pool reserves its full capacity at construction. Stream scans visit only slots initialized during the current connection incarnation, so the last live request in this workload still requires a full scan.
+
+CoreHeldTickets measures a complete request and a final response on one persistent connection. Each endpoint has one available command slot after 0, 63 or 511 completed tickets. The measured exchange includes admission, frame processing and returning both new tickets.
+
+CoreHeldLoans measures receiving one empty DATA frame, attempting to retain it and returning any newly acquired loan. The cases cover an empty pool, one available slot and a full pool. Empty DATA isolates descriptor selection from payload copying and flow-control output. CoreExchange exercises retention with a nonempty payload.
+
+CoreBlockedOutput measures one service attempt on an established connection. Each open stream has a positive DATA command and zero stream credit. The cases use 1, 16, 128 and 512 streams with one command slot each. Output selection visits each command slot at most once, checks readiness only at the head of each stream and preserves admission order across eligible heads. Include CoreExchange when measuring the cost of maintaining those heads during ordinary service.
+
+HpackFieldReuse separates exact static matches, repeated common names, repeated custom names and changing values that exceed table capacity. It reports encoded wire bytes alongside CPU time and allocations after cold setup. Compare both hits and misses: dynamic lookup can avoid retransmitting values, while misses still pay for that search. These convenience-codec measurements do not replace the provisioned core checks.
+
+Change payload sizes, capacities, concurrency and fragmentation to match your workload. Use repeated runs and a comparison tool such as benchstat when already installed. Inspect CPU and allocation profiles for a representative case:
+
+```bash
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreExchange$' -benchtime=1s -cpuprofile=cpu.out -memprofile=mem.out .
+go tool pprof cpu.out
+go tool pprof -alloc_space mem.out
+```
+
+## Native measurements
+
+Use the intrinsics compiler to build locally, then run the executable on real Linux 6.18+. Remote hosts need the executable only.
+
+```bash
+go test -c -o /tmp/zh2-native.test ./urex
+# On the target Linux host:
+./zh2-native.test -test.timeout=120s -test.run '^TestNativeProvisionedSendAllocations$' -test.v
+```
+
+This allocation check includes first-use and reused command admission, native draft/record transfer, receipt handling and command completion after provisioning. It is not a throughput or tail-latency benchmark. Measure full applications against equivalent direct implementations on the same runtime, including identical ownership, copied bytes, flow control, scheduling and failure behavior.
+
+## Compiler and cost boundaries
+
+```bash
+go test -c -gcflags='code.hybscloud.com/zh2/...=-m=2' -o /tmp/zh2-native.test ./urex 2> escapes.txt
+go test -c -gcflags='code.hybscloud.com/zh2/...=-S' -o /tmp/zh2-native.test ./urex 2> assembly.txt
+```
+
+A full Go tool distribution also provides `go tool objdump` for inspecting the
+linked executable; compiler assembly output works with trimmed distributions.
+
+Inspect cold allocations separately from hot paths. Accepted command copies, frame preparation, protocol-to-provider copies, bounded slot scans, generation checks and policy calls remain real work. The convenience HPACK codecs, StreamMap and FieldBlockAssembler can allocate; constructor costs are not part of provisioned-path claims. Zero allocation alone does not prove zero abstraction overhead.

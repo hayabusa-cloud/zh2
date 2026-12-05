@@ -1,0 +1,430 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zh2
+
+import (
+	"encoding/binary"
+
+	"code.hybscloud.com/iox"
+)
+
+type outputState struct {
+	live, accepted, withdrawn           bool
+	generation                          uint64
+	command, stream, n, offset, payload int
+	kind, flags                         uint8
+	final                               bool
+	credit                              int32
+}
+
+const (
+	outPreface uint8 = iota + 1
+	outSettings
+	outControl
+	outGoAway
+	outReset
+	outConnCredit
+	outStreamCredit
+	outCommand
+)
+
+// Output is an immutable prepared wire fragment. Exactly one exists per core.
+// Check Ready immediately before host admission, then call Accept. Feed exact
+// local progress to Advance after the host no longer reads those bytes.
+type Output struct {
+	conn               *Conn
+	parent, generation uint64
+}
+
+func (o Output) lookup() *outputState {
+	if o.conn == nil || o.parent != o.conn.generation || !o.conn.out.live || o.generation != o.conn.out.generation {
+		return nil
+	}
+	return &o.conn.out
+}
+
+// Bytes borrows the unconsumed suffix until Advance or Discard.
+func (o Output) Bytes() []byte {
+	x := o.lookup()
+	if x == nil {
+		return nil
+	}
+	return o.conn.output[x.offset:x.n:x.n]
+}
+
+// Ready checks whether the transport may admit the prepared frame. A reduced
+// peer stream limit can park an opening, returning false and nil. Peer reset
+// withdraws private stream output with ErrStreamReset. A started field block
+// remains eligible through its final CONTINUATION.
+func (o Output) Ready() (bool, error) {
+	x := o.lookup()
+	if x == nil {
+		return false, ErrStale
+	}
+	c := o.conn
+	if c.Closed() {
+		return false, c.closeError()
+	}
+	if x.withdrawn {
+		return false, c.withdrawalError(x)
+	}
+	if x.kind == outCommand {
+		cmd := &c.commands[x.command]
+		var data []byte
+		if cmd.kind == FrameData {
+			data = cmd.data[cmd.pos:]
+		}
+		if err := c.check(c.ref(x.stream), ResumeFrontier, cmd.headers, data); err != nil {
+			c.Abort(err)
+			return false, err
+		}
+	}
+	if x.accepted {
+		return true, nil
+	}
+	if x.kind == outCommand && c.commands[x.command].kind == FrameData {
+		cmd := &c.commands[x.command]
+		if cmd.err != nil {
+			return false, cmd.err
+		}
+		if x.payload > 0 && (c.sendWindow < int32(x.payload) || c.streams[x.stream].stream.SendWindow.size < int32(x.payload)) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *Conn) closeError() error {
+	if err := c.Err(); err != nil {
+		return err
+	}
+	return ErrClosed
+}
+
+func (c *Conn) withdrawalError(x *outputState) error {
+	if x.kind != outCommand || c.streams[x.stream].reset {
+		return ErrStreamReset
+	}
+	return c.commands[x.command].err // nil for an opening parked by SETTINGS
+}
+
+// Accept records host admission after a successful Ready check. It charges
+// DATA send credit and exposes advertised receive credit, allowing peer replies
+// before CQE observation. It neither completes the command nor releases storage.
+func (o Output) Accept() error {
+	x := o.lookup()
+	if x == nil {
+		return ErrStale
+	}
+	if x.withdrawn {
+		if err := o.conn.withdrawalError(x); err != nil {
+			return err
+		}
+		return iox.ErrWouldBlock
+	}
+	if x.accepted {
+		return nil
+	}
+	x.accepted = true
+	if x.kind == outCommand {
+		s := &o.conn.streams[x.stream]
+		if o.conn.commands[x.command].kind == FrameData {
+			o.conn.sendWindow -= int32(x.payload)
+			s.stream.SendWindow.size -= int32(x.payload)
+		} else {
+			s.localOpened = true
+		}
+		// The flag belongs to this frame, even when a command spans several.
+		if x.flags&FlagEndStream != 0 {
+			s.localEnded = true
+		}
+	}
+	if x.kind == outConnCredit {
+		o.conn.recvWindow += x.credit
+	}
+	if x.kind == outStreamCredit {
+		o.conn.streams[x.stream].stream.RecvWindow.size += x.credit
+	}
+	return nil
+}
+
+// Advance consumes a reported prefix once. Errors matching [iox.ErrWouldBlock]
+// preserve the suffix. Any other error terminates the connection. n includes
+// HTTP/2 framing. A binding must wait for host release before advancing.
+func (o Output) Advance(n int, err error) error {
+	x := o.lookup()
+	if x == nil {
+		return ErrStale
+	}
+	if n < 0 || n > x.n-x.offset {
+		return ErrInvalidTransition
+	}
+	if n > 0 && !x.accepted {
+		if e := o.Accept(); e != nil {
+			return e
+		}
+	}
+	c := o.conn
+	if x.kind == outCommand {
+		cmd := &c.commands[x.command]
+		cmd.wireWritten += n
+		if cmd.kind == FrameData {
+			cmd.written += max(0, x.offset+n-9) - max(0, x.offset-9)
+		}
+	}
+	x.offset += n
+	if err != nil && iox.IsWouldBlock(err) {
+		err = nil
+	}
+	if err != nil || c.Closed() {
+		if err == nil {
+			err = c.closeError()
+		}
+		ci := x.command
+		kind := x.kind
+		x.live = false
+		// A completion observer may submit new work or abort the parent.
+		c.Revoke(err)
+		if kind == outCommand {
+			c.complete(ci, err)
+		}
+		c.Abort(err)
+		c.wake()
+		return err
+	}
+	if x.offset != x.n {
+		return iox.ErrWouldBlock
+	}
+	saved := *x
+	x.live = false
+	switch saved.kind {
+	case outCommand:
+		cmd := &c.commands[saved.command]
+		cmd.pos += saved.payload
+		if saved.final {
+			c.barrier = -1
+			c.complete(saved.command, cmd.err)
+		} else if cmd.err != nil && cmd.kind == FrameData {
+			c.complete(saved.command, cmd.err)
+		}
+	case outReset:
+		c.streams[saved.stream].resetPending = false
+		c.reap(saved.stream)
+	case outGoAway:
+		if saved.final {
+			c.Abort(c.err)
+		}
+	}
+	if saved.stream >= 0 {
+		c.reap(saved.stream)
+	}
+	c.wake()
+	return nil
+}
+
+// Discard retracts unadmitted output after Ready returned false or an error.
+// A blocked DATA frame or parked opening returns to its command so other
+// output can proceed. An error settles the command. A field block already
+// admitted to the transport must finish on a live parent.
+func (o Output) Discard() error {
+	x := o.lookup()
+	if x == nil {
+		return ErrStale
+	}
+	if x.accepted {
+		return ErrInvalidTransition
+	}
+	c := o.conn
+	ready, reason := o.Ready()
+	if ready {
+		return ErrInvalidTransition
+	}
+	x.live = false
+	if x.kind == outCommand && reason != nil {
+		c.complete(x.command, reason)
+	} else if x.stream >= 0 {
+		c.reap(x.stream)
+	}
+	c.wake()
+	return nil
+}
+
+// NextOutput prepares at most one frame in provisioned storage, or returns
+// ErrWouldBlock when input, peer credit or application work is required.
+// Repeated calls while output is outstanding return the same capability.
+func (c *Conn) NextOutput() (Output, error) {
+	if c.out.live {
+		return Output{c, c.generation, c.out.generation}, nil
+	}
+	if !c.started || c.Closed() {
+		return Output{}, ErrClosed
+	}
+	x := outputState{live: true, command: -1, stream: -1, generation: c.out.generation + 1}
+	if x.generation == 0 {
+		c.Abort(ErrClosed)
+		return Output{}, ErrClosed
+	}
+	if c.barrier >= 0 {
+		return c.prepareCommand(c.barrier, x)
+	}
+	switch {
+	case c.preface:
+		c.preface = false
+		x.kind, x.n = outPreface, copy(c.output, ClientPreface)
+	case c.settings:
+		c.settings = false
+		payload := c.output[9:9]
+		put := func(id uint16, value uint32) {
+			payload = binary.BigEndian.AppendUint16(payload, id)
+			payload = binary.BigEndian.AppendUint32(payload, value)
+		}
+		put(SettingsHeaderTableSize, 4096)
+		if c.role == ClientRole {
+			put(SettingsEnablePush, 0)
+		}
+		put(SettingsMaxConcurrentStreams, uint32(c.opts.Streams))
+		put(SettingsInitialWindowSize, uint32(c.opts.InitialWindow))
+		put(SettingsMaxFrameSize, uint32(c.opts.MaxFrameSize))
+		put(SettingsMaxHeaderListSize, uint32(c.opts.HeaderBytes))
+		if c.opts.EnableConnect {
+			put(SettingsEnableConnectProtocol, 1)
+		}
+		x.kind, x.n = outSettings, EncodeFrame(c.output, FrameSettings, 0, 0, payload)
+	case c.controlN > 0:
+		ctrl := &c.controls[c.controlHead]
+		x.kind, x.n = outControl, copy(c.output, ctrl.data[:ctrl.n])
+		c.controlHead = (c.controlHead + 1) % len(c.controls)
+		c.controlN--
+	case c.goaway && !c.unopenedRequests():
+		c.goaway = false
+		// Capture whether completing this GOAWAY closes the parent. A later
+		// error can queue another GOAWAY while a graceful one is borrowed.
+		x.final = c.err != nil
+		binary.BigEndian.PutUint32(c.output[9:], c.lastAdmittedPeer)
+		binary.BigEndian.PutUint32(c.output[13:], c.goawayCode)
+		x.kind, x.n = outGoAway, EncodeFrame(c.output, FrameGoAway, 0, 0, c.output[9:17])
+	case c.credit > 0:
+		x.kind, x.credit = outConnCredit, c.credit
+		c.credit = 0
+		binary.BigEndian.PutUint32(c.output[9:], uint32(x.credit))
+		x.n = EncodeFrame(c.output, FrameWindowUpdate, 0, 0, c.output[9:13])
+	default:
+		for i := range c.streams {
+			s := &c.streams[i]
+			if !s.used {
+				continue
+			}
+			if s.resetPending {
+				x.kind, x.stream = outReset, i
+				binary.BigEndian.PutUint32(c.output[9:], s.resetCode)
+				x.n = EncodeFrame(c.output, FrameRSTStream, 0, s.stream.ID, c.output[9:13])
+				break
+			}
+			if s.credit > 0 && s.stream.canRecvData() {
+				x.kind, x.stream, x.credit = outStreamCredit, i, s.credit
+				s.credit = 0
+				binary.BigEndian.PutUint32(c.output[9:], uint32(x.credit))
+				x.n = EncodeFrame(c.output, FrameWindowUpdate, 0, s.stream.ID, c.output[9:13])
+				break
+			}
+		}
+		if x.kind == 0 {
+			candidate := c.nextCommand()
+			if candidate < 0 {
+				return Output{}, iox.ErrWouldBlock
+			}
+			return c.prepareCommand(candidate, x)
+		}
+	}
+	c.out = x
+	return Output{c, c.generation, x.generation}, nil
+}
+
+// Select the oldest enabled per-stream head, independently of slot reuse.
+func (c *Conn) nextCommand() int {
+	candidate := -1
+	limitChecked, openingBlocked := false, false
+	for i := range c.commands {
+		cmd := &c.commands[i]
+		if !cmd.used || cmd.done || cmd.prev != 0 {
+			continue
+		}
+		s := &c.streams[cmd.stream]
+		if cmd.kind == FrameData && cmd.pos < len(cmd.data) && (c.sendWindow <= 0 || s.stream.SendWindow.size <= 0) {
+			continue
+		}
+		if c.role == ClientRole && cmd.kind == FrameHeaders && !s.localOpened {
+			if !limitChecked {
+				openingBlocked = c.atPeerStreamLimit(true)
+				limitChecked = true
+			}
+			if openingBlocked {
+				continue
+			}
+		}
+		if candidate < 0 || cmd.order < c.commands[candidate].order {
+			candidate = i
+		}
+	}
+	return candidate
+}
+
+func (c *Conn) unopenedRequests() bool {
+	if c.role != ClientRole {
+		return false
+	}
+	for i := range c.streams {
+		s := &c.streams[i]
+		if s.used && !s.reset && !s.localOpened && s.commandTail != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Conn) prepareCommand(i int, x outputState) (Output, error) {
+	cmd := &c.commands[i]
+	x.kind, x.command, x.stream = outCommand, i, int(cmd.stream)
+	payload := cmd.data
+	typ := cmd.kind
+	if cmd.kind == FrameHeaders {
+		if c.barrier == i {
+			typ = FrameContinuation
+		} else {
+			c.sendBlock = c.encoder.Encode(c.sendBlock[:0], cmd.headers)
+			c.barrier = i
+		}
+		payload = c.sendBlock
+	}
+	n := min(len(payload)-cmd.pos, len(c.output)-9, int(c.peer.MaxFrameSize))
+	if cmd.kind == FrameData && n > 0 {
+		n = min(n, int(c.sendWindow), int(c.streams[cmd.stream].stream.SendWindow.size))
+	}
+	if n < 0 {
+		return Output{}, iox.ErrWouldBlock
+	}
+	x.payload, x.final = n, cmd.pos+n == len(payload)
+	if cmd.end && (typ == FrameHeaders || typ == FrameData && x.final) {
+		x.flags |= FlagEndStream
+	}
+	if cmd.kind == FrameHeaders && x.final {
+		x.flags |= FlagEndHeaders
+	}
+	x.n = EncodeFrame(c.output, typ, x.flags, c.streams[cmd.stream].stream.ID, payload[cmd.pos:cmd.pos+n])
+	c.out = x
+	return Output{c, c.generation, x.generation}, nil
+}
+
+func (c *Conn) queueControl(typ, flags uint8, stream uint32, payload []byte) error {
+	if c.controlN == len(c.controls) {
+		c.Abort(ErrCapacity)
+		return ErrCapacity
+	}
+	x := &c.controls[(c.controlHead+c.controlN)%len(c.controls)]
+	x.n = EncodeFrame(x.data[:], typ, flags, stream, payload)
+	c.controlN++
+	c.wake()
+	return nil
+}

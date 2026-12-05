@@ -1,0 +1,782 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"runtime"
+	"runtime/debug"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/iofd"
+	"code.hybscloud.com/iox"
+	"code.hybscloud.com/urex"
+	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zh2"
+	h2urex "code.hybscloud.com/zh2/urex"
+)
+
+func native(t *testing.T, core zh2.Options) (*urex.Runtime, *h2urex.Binding) {
+	return nativeWith(t, h2urex.Options{Residents: 2, Quantum: 2, Core: core}, nil)
+}
+
+func nativeWith(t *testing.T, opts h2urex.Options, wrap func(urex.Handler) urex.Handler) (*urex.Runtime, *h2urex.Binding) {
+	t.Helper()
+	b, err := h2urex.New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := b.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
+	h := b.Middleware()(urex.NoopHandler{})
+	if wrap != nil {
+		h = wrap(h)
+	}
+	rt, err := urex.NewRuntime(h, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err = rt.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return rt, b
+}
+
+func suppress(h urex.Handler) urex.Handler {
+	return urex.Apply(h,
+		urex.AcceptMiddleware(func(urex.Handler) func(context.Context, urex.Conn, urex.Listener) {
+			return func(context.Context, urex.Conn, urex.Listener) {}
+		}),
+		urex.ConnectMiddleware(func(urex.Handler) func(context.Context, urex.Conn) { return func(context.Context, urex.Conn) {} }),
+		urex.DisconnectMiddleware(func(urex.Handler) func(context.Context, urex.Conn) { return func(context.Context, urex.Conn) {} }),
+		urex.CloseMiddleware(func(urex.Handler) func(context.Context, int32) { return func(context.Context, int32) {} }),
+		urex.StopMiddleware(func(urex.Handler) func(context.Context) { return func(context.Context) {} }),
+	)
+}
+
+func TestNativeSuppressedObserversRetainDataThroughShutdown(t *testing.T) {
+	var loan zh2.DataLoan
+	var stream zh2.StreamRef
+	closed := 0
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Core: zh2.Options{OnClose: func(*zh2.Conn, error) { closed++ }, OnData: func(s zh2.StreamRef, d zh2.DataChunk, _ bool) {
+		stream = s
+		var err error
+		loan, err = d.Retain()
+		if err != nil {
+			t.Error(err)
+		}
+	}}}, suppress)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	e := zh2.NewHpackEncoder(4096)
+	block := e.Encode(nil, []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}})
+	data := append([]byte(nil), zh2.ClientPreface...)
+	add := func(typ, flags uint8, id uint32, p []byte) {
+		off := len(data)
+		data = append(data, make([]byte, 9+len(p))...)
+		zh2.EncodeFrame(data[off:], typ, flags, id, p)
+	}
+	add(zh2.FrameSettings, 0, 0, nil)
+	add(zh2.FrameHeaders, zh2.FlagEndHeaders, 1, block)
+	add(zh2.FrameData, 0, 1, []byte("retained"))
+	add(zh2.FramePing, 0, 0, []byte("12345678"))
+	if _, err = peer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	acked := make(chan error, 1)
+	go func() {
+		_ = peer.SetReadDeadline(time.Now().Add(4 * time.Second))
+		for {
+			var header [9]byte
+			if _, err := io.ReadFull(peer, header[:]); err != nil {
+				acked <- err
+				return
+			}
+			n := int(header[0])<<16 | int(header[1])<<8 | int(header[2])
+			payload := make([]byte, n)
+			if _, err := io.ReadFull(peer, payload); err != nil {
+				acked <- err
+				return
+			}
+			if header[3] == zh2.FramePing && header[4]&zh2.FlagACK != 0 {
+				if string(payload) != "12345678" {
+					acked <- errors.New("PING payload changed")
+				} else {
+					acked <- nil
+				}
+				return
+			}
+		}
+	}()
+	var ackErr error
+	poll(t, rt, func() bool {
+		select {
+		case ackErr = <-acked:
+			return true
+		default:
+			return false
+		}
+	})
+	if ackErr != nil || string(loan.Bytes()) != "retained" {
+		t.Fatalf("control=%v loan=%q", ackErr, loan.Bytes())
+	}
+	endpoint, ok := b.Endpoint(stream.Connection())
+	if !ok {
+		t.Fatal("missing admission")
+	}
+	if err = rt.Shutdown(); !errors.Is(err, urex.ErrDrainTimeout) {
+		t.Fatalf("held loan shutdown=%v", err)
+	}
+	if stream.Valid() || closed != 1 || string(loan.Bytes()) != "retained" {
+		t.Fatal("revocation changed retained observation")
+	}
+	if _, ok = b.Connection(endpoint); ok {
+		t.Fatal("retired admission remains usable")
+	}
+	if err = loan.Return(); err != nil {
+		t.Fatal(err)
+	}
+	if err = rt.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if closed != 1 {
+		t.Fatal("duplicate close")
+	}
+}
+
+func TestNativeClientFilteredConnectAndGracefulDrain(t *testing.T) {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	server := &http.Server{Protocols: protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go server.Serve(ln)
+	var c *zh2.Conn
+	var ended bool
+	closed := 0
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Core: zh2.Options{OnComplete: returnTicket(t), OnReady: func(core *zh2.Conn) {
+		c = core
+		_, _, err := core.Request([]zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: ln.Addr().String()}, {Name: ":path", Value: "/"}}, true)
+		if err != nil {
+			t.Error(err)
+		}
+	}, OnHeaders: func(_ zh2.StreamRef, _ []zh2.Header, end bool) { ended = end }, OnClose: func(_ *zh2.Conn, err error) {
+		if err != nil {
+			t.Error(err)
+		}
+		closed++
+	}}}, suppress)
+	if _, err = rt.Connect("tcp4", ln.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return ended })
+	e, ok := b.Endpoint(c)
+	if !ok {
+		t.Fatal("missing client admission")
+	}
+	deadline := time.Now().Add(time.Second)
+	if err = c.Drain(deadline); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return closed == 1 })
+	if _, ok = b.Connection(e); ok {
+		t.Fatal("drained admission remained live")
+	}
+	if c.Deadline() != deadline {
+		t.Fatal("drain deadline changed")
+	}
+	if err = rt.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeFailedConnectNeverActivatesCore(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	ready, closed := 0, 0
+	rt, b := native(t, zh2.Options{OnReady: func(*zh2.Conn) { ready++ }, OnClose: func(*zh2.Conn, error) { closed++ }})
+	conn, err := rt.Connect("tcp4", addr)
+	if err != nil {
+		return
+	}
+	e, ok := rt.Endpoint(conn)
+	if !ok {
+		t.Fatal("pending endpoint missing")
+	}
+	poll(t, rt, func() bool { _, ok := rt.Endpoint(conn); return !ok })
+	if _, ok = b.Connection(e); ok || ready != 0 || closed != 0 {
+		t.Fatal("failed connect activated protocol")
+	}
+}
+
+func TestNativeProvisionedSendAllocations(t *testing.T) {
+	var stream zh2.StreamRef
+	completed := 0
+	rt, _ := native(t, zh2.Options{OnComplete: func(x zh2.Ticket) {
+		if err := x.Return(); err != nil {
+			t.Error(err)
+		}
+		completed++
+	}, OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s }})
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	e := zh2.NewHpackEncoder(4096)
+	block := e.Encode(nil, []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}})
+	p := append([]byte(nil), zh2.ClientPreface...)
+	p = append(p, make([]byte, 9+9+len(block))...)
+	zh2.EncodeFrame(p[len(zh2.ClientPreface):], zh2.FrameSettings, 0, 0, nil)
+	zh2.EncodeFrame(p[len(zh2.ClientPreface)+9:], zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 1, block)
+	if _, err = peer.Write(p); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return stream.Valid() })
+	fields := []zh2.Header{{Name: ":status", Value: "200"}}
+	payload := []byte("data")
+	var backoff iox.Backoff
+	backoff.SetMax(time.Millisecond)
+	wait := func(want int) {
+		for completed < want {
+			err := rt.Poll()
+			if err == iox.ErrWouldBlock {
+				backoff.Wait()
+			} else if err != nil {
+				t.Fatal(err)
+			} else {
+				backoff.Reset()
+			}
+		}
+	}
+	gc := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(gc)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err = stream.SendHeaders(fields, false); err != nil {
+		t.Fatal(err)
+	}
+	wait(1)
+	if _, err = stream.SendData(payload, false); err != nil {
+		t.Fatal(err)
+	}
+	wait(2)
+	runtime.ReadMemStats(&after)
+	if n := after.Mallocs - before.Mallocs; n != 0 {
+		t.Fatalf("first native output allocations=%d", n)
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		want := completed + 1
+		if _, err := stream.SendData(payload, false); err != nil {
+			t.Fatal(err)
+		}
+		wait(want)
+	}); n != 0 {
+		t.Fatalf("reused native output allocations=%v", n)
+	}
+}
+
+func poll(t *testing.T, rt *urex.Runtime, done func() bool) {
+	t.Helper()
+	due := time.Now().Add(5 * time.Second)
+	var backoff iox.Backoff
+	backoff.SetMax(time.Millisecond)
+	for !done() {
+		if !time.Now().Before(due) {
+			t.Fatal("protocol deadline")
+		}
+		err := rt.Poll()
+		if err == iox.ErrWouldBlock {
+			backoff.Wait()
+		} else if err != nil {
+			t.Fatal(err)
+		} else {
+			backoff.Reset()
+		}
+	}
+}
+
+func listen(t *testing.T, rt *urex.Runtime) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	raw, err := ln.(*net.TCPListener).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fd iofd.FD
+	var dupErr error
+	if err = raw.Control(func(source uintptr) { original := iofd.FD(source); fd, dupErr = original.Dup() }); err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	if dupErr != nil {
+		t.Fatal(dupErr)
+	}
+	if err = rt.ListenFD(int32(fd)); err != nil {
+		_ = fd.Close()
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func returnTicket(t *testing.T) func(zh2.Ticket) {
+	return func(x zh2.Ticket) {
+		if err := x.Return(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestNativeServerIndependentHTTP2(t *testing.T) {
+	var requests, closed int
+	rt, _ := native(t, zh2.Options{OnComplete: returnTicket(t), OnClose: func(*zh2.Conn, error) { closed++ },
+		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, end bool) {
+			requests++
+			if !end {
+				t.Error("GET request did not end")
+			}
+			if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}, {Name: "content-length", Value: "5"}}, false); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.SendData([]byte("hello"), true); err != nil {
+				t.Error(err)
+			}
+		}})
+	addr := listen(t, rt)
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{Protocols: protocols}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 4 * time.Second}
+	type result struct {
+		data    []byte
+		err     error
+		version int
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, err := client.Get("http://" + addr + "/native")
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		body, err := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		done <- result{body, err, res.ProtoMajor}
+	}()
+	var got result
+	poll(t, rt, func() bool {
+		select {
+		case got = <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	if got.err != nil || string(got.data) != "hello" || got.version != 2 || requests != 1 {
+		t.Fatalf("result=%+v requests=%d", got, requests)
+	}
+	if err := rt.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if closed != 1 {
+		t.Fatalf("close notifications=%d", closed)
+	}
+}
+
+func TestNativeClientIndependentHTTP2(t *testing.T) {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	payload := bytes.Repeat([]byte("x"), 100000)
+	server := &http.Server{Protocols: protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Error("independent peer did not negotiate HTTP/2")
+		}
+		_, _ = w.Write(payload)
+	})}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go server.Serve(ln)
+	var body []byte
+	var ended bool
+	rt, _ := native(t, zh2.Options{OnComplete: returnTicket(t), OnReady: func(c *zh2.Conn) {
+		if c.Role() != zh2.ClientRole {
+			t.Error("incorrect client role")
+		}
+		_, _, err := c.Request([]zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: ln.Addr().String()}, {Name: ":path", Value: "/native"}}, true)
+		if err != nil {
+			t.Error(err)
+		}
+	}, OnData: func(_ zh2.StreamRef, d zh2.DataChunk, end bool) { body = append(body, d.Bytes()...); ended = end }})
+	if _, err = rt.Connect("tcp4", ln.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return ended })
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("body length=%d", len(body))
+	}
+}
+
+func TestNativeTunnelResetWhileSiblingReadsSnapshot(t *testing.T) {
+	var client *zh2.Conn
+	var loan zh2.DataLoan
+	var ready, held, reset, ended bool
+	var snapshot string
+	var update, reply zh2.Ticket
+	opts := zh2.Options{EnableConnect: true, Streams: 2}
+	opts.OnReady = func(c *zh2.Conn) {
+		if c.Role() == zh2.ClientRole {
+			client = c
+		}
+	}
+	opts.OnComplete = func(ticket zh2.Ticket) {
+		if ticket != update && ticket != reply {
+			if err := ticket.Return(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	opts.OnHeaders = func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+		if s.Connection().Role() == zh2.ClientRole {
+			if s.ID() == 1 {
+				ready = s.Tunnel()
+			}
+			return
+		}
+		if s.ID() == 1 {
+			if _, err := s.SendConnectResponse("200", false); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		reply, err = s.SendData([]byte("snapshot"), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts.OnData = func(s zh2.StreamRef, d zh2.DataChunk, end bool) {
+		if s.Connection().Role() == zh2.ServerRole {
+			var err error
+			loan, err = d.Retain()
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = true
+			return
+		}
+		snapshot += string(d.Bytes())
+		ended = end
+	}
+	opts.OnReset = func(s zh2.StreamRef, code uint32) {
+		if s.Connection().Role() == zh2.ServerRole && s.ID() == 1 && code == zh2.ErrCodeCancel {
+			reset = true
+		}
+	}
+	rt, _ := nativeWith(t, h2urex.Options{Residents: 2, Quantum: 1, Core: opts}, nil)
+	addr := listen(t, rt)
+	if _, err := rt.Connect("tcp4", addr); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return client != nil })
+	fields := []zh2.Header{{Name: ":method", Value: "CONNECT"}, {Name: ":protocol", Value: "room"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: addr}, {Name: ":path", Value: "/room"}}
+	tunnel, _, err := client.Request(fields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return ready })
+	update, err = tunnel.SendData([]byte("update"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return held })
+	if err = tunnel.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	fields = []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: addr}, {Name: ":path", Value: "/snapshot"}}
+	if _, _, err = client.Request(fields, true); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool {
+		r, ok := reply.Observe()
+		return reset && ended && ok && r.Done
+	})
+	if snapshot != "snapshot" || string(loan.Bytes()) != "update" || client.Err() != nil {
+		t.Fatalf("snapshot=%q loan=%q connection=%v", snapshot, loan.Bytes(), client.Err())
+	}
+	for ticket, size := range map[zh2.Ticket]int{update: len("update"), reply: len("snapshot")} {
+		r, ok := ticket.Observe()
+		if !ok || !r.Done || r.Written != size || r.WireWritten != 9+size || !r.Released {
+			t.Fatalf("ticket %+v", r)
+		}
+		if err := ticket.Return(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := loan.Return(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativePeerControlsFirstCredit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target int
+	}{{"trigger-within-window", 1}, {"trigger-beyond-window", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var client *zh2.Conn
+			var streams [4]zh2.StreamRef // primer, then the three candidates
+			var marker zh2.StreamRef
+			var prime, opened int
+			var acknowledged bool
+			var received []uint32
+			var primerLoans, probes []zh2.DataLoan
+			opts := zh2.Options{Streams: 5, Loans: 8, CommandBytes: 65535, OnComplete: returnTicket(t)}
+			opts.OnReady = func(c *zh2.Conn) {
+				if c.Role() == zh2.ClientRole {
+					client = c
+				}
+			}
+			opts.OnHeaders = func(s zh2.StreamRef, _ []zh2.Header, end bool) {
+				if s.Connection().Role() == zh2.ServerRole {
+					if s.ID() != marker.ID() {
+						opened++
+						return
+					}
+					if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, true); err != nil {
+						t.Fatal(err)
+					}
+				} else if s.ID() == marker.ID() && end {
+					acknowledged = true
+				}
+			}
+			opts.OnData = func(s zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
+				if s.ID() == streams[0].ID() {
+					prime += len(chunk.Bytes())
+				} else {
+					received = append(received, s.ID())
+					if s.ID() == streams[1+tc.target].ID() {
+						return
+					}
+				}
+				loan, err := chunk.Retain()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s.ID() == streams[0].ID() {
+					primerLoans = append(primerLoans, loan)
+				} else {
+					probes = append(probes, loan)
+				}
+			}
+			rt, _ := nativeWith(t, h2urex.Options{Residents: 2, Quantum: 1, Core: opts}, nil)
+			t.Cleanup(func() {
+				for _, group := range [][]zh2.DataLoan{primerLoans, probes} {
+					for _, loan := range group {
+						if err := loan.Return(); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			})
+			addr := listen(t, rt)
+			if _, err := rt.Connect("tcp4", addr); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return client != nil })
+			fields := []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: addr}, {Name: ":path", Value: "/"}}
+			for i := range streams {
+				s, _, err := client.Request(fields, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				streams[i] = s
+			}
+			poll(t, rt, func() bool { return opened == len(streams) })
+			if _, err := streams[0].SendData(make([]byte, 65533), false); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return prime == 65533 })
+			for _, s := range streams[1:] {
+				if _, err := s.SendData([]byte{'x'}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// This ordinary HTTP round trip witnesses service while DATA can be blocked.
+			var err error
+			marker, _, err = client.Request(fields, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return acknowledged })
+			if tc.target == 2 {
+				if len(received) != 2 || len(probes) != 2 {
+					t.Fatalf("before release: received %v, held %d probe loans", received, len(probes))
+				}
+				if err := probes[0].Return(); err != nil {
+					t.Fatal(err)
+				}
+				probes = probes[1:]
+			}
+			poll(t, rt, func() bool { return len(received) == 3 })
+			for i, id := range received {
+				if id != streams[i+1].ID() {
+					t.Fatalf("probe order %v", received)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeSplitCreditReachesResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed int
+	}{{"one-byte-seed", 1}, {"two-byte-seed", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var client *zh2.Conn
+			var primer, a, b, tail zh2.StreamRef
+			var held []zh2.DataLoan
+			received := make(map[uint32]int)
+			replies := make(map[uint32]bool)
+			lastB := -1
+			release := func(i int) {
+				if err := held[i].Return(); err != nil {
+					t.Fatal(err)
+				}
+				held[i] = zh2.DataLoan{}
+			}
+			respond := func(s zh2.StreamRef) {
+				if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts := zh2.Options{Streams: 5, Loans: 16, CommandBytes: 65535, OnComplete: returnTicket(t)}
+			opts.OnReady = func(c *zh2.Conn) {
+				if c.Role() == zh2.ClientRole {
+					client = c
+				}
+			}
+			opts.OnHeaders = func(s zh2.StreamRef, _ []zh2.Header, end bool) {
+				if end && s.Connection().Role() == zh2.ServerRole {
+					respond(s)
+				} else if end {
+					replies[s.ID()] = true
+				}
+			}
+			opts.OnData = func(s zh2.StreamRef, d zh2.DataChunk, end bool) {
+				loan, err := d.Retain()
+				if err != nil {
+					t.Fatal(err)
+				}
+				held = append(held, loan)
+				received[s.ID()] += len(d.Bytes())
+				if s.ID() == b.ID() {
+					lastB = len(held) - 1
+					if received[b.ID()] == 2 {
+						release(0)
+					}
+				}
+				if s.ID() == tail.ID() {
+					if !end || string(d.Bytes()) != "!" {
+						t.Fatal("incorrect final body")
+					}
+					respond(s)
+				}
+			}
+			rt, _ := nativeWith(t, h2urex.Options{Residents: 2, Quantum: 1, Core: opts}, nil)
+			t.Cleanup(func() {
+				for i, loan := range held {
+					if loan.Bytes() != nil {
+						release(i)
+					}
+				}
+			})
+			addr := listen(t, rt)
+			if _, err := rt.Connect("tcp4", addr); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return client != nil })
+			fields := []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"},
+				{Name: ":authority", Value: addr}, {Name: ":path", Value: "/"}}
+			open := func(end bool) zh2.StreamRef {
+				s, _, err := client.Request(fields, end)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			send := func(s zh2.StreamRef, p []byte, end bool) {
+				if _, err := s.SendData(p, end); err != nil {
+					t.Fatal(err)
+				}
+			}
+			primer, a, b, tail = open(false), open(false), open(false), open(false)
+			base := 65535 - tc.seed - 2
+			send(primer, make([]byte, base), false)
+			poll(t, rt, func() bool { return received[primer.ID()] == base })
+			unit := len(held)
+			send(primer, []byte{1}, false)
+			send(primer, []byte{2}, false)
+			poll(t, rt, func() bool { return received[primer.ID()] == base+2 })
+			release(unit)
+			send(a, []byte("aa"), false)
+			send(b, []byte("bb"), false)
+			send(tail, []byte("!"), true)
+			poll(t, rt, func() bool { return received[a.ID()] == 2 })
+			release(unit + 1)
+			if tc.seed == 1 {
+				poll(t, rt, func() bool { return received[b.ID()] == 1 })
+				marker := open(true)
+				poll(t, rt, func() bool { return replies[marker.ID()] })
+				if received[b.ID()] != 1 || replies[tail.ID()] || len(held[lastB].Bytes()) != 1 {
+					t.Fatal("unexpected progress with one outstanding trigger byte")
+				}
+				// One additional application release completes the waiting suffix.
+				release(lastB)
+			}
+			poll(t, rt, func() bool { return replies[tail.ID()] })
+			if received[b.ID()] != 2 || received[tail.ID()] != 1 {
+				t.Fatalf("incorrect completed bodies: %v", received)
+			}
+		})
+	}
+}

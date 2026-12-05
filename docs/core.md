@@ -1,0 +1,81 @@
+# Core execution contract
+
+`NewConn` fixes the role and capacities. `Start` follows transport establishment and queues the appropriate preface/settings without invoking application callbacks. `OnReady` observes the peer's valid initial SETTINGS. It does not mean that a request or remote application action completed.
+
+All calls use one serialized owner. Application callbacks may submit commands, reset streams, drain or abort. They must not reenter Start, Reuse, input or output service. Guards and Wake callbacks must not issue commands or reenter the core. Cold construction and reuse are explicit.
+
+## Capacity and admission
+
+Zero options select bounded defaults. Each queued command reserves room for copied fields and data. Each connection reserves one `HeaderBlockBytes` buffer per direction, so a large incoming field section can arrive while an outgoing one awaits a CONTINUATION. `HeaderBytes` limits an uncompressed field section, including the 32-byte per-field accounting overhead.
+
+Outgoing command admission also honors the peer's advertised `SETTINGS_MAX_HEADER_LIST_SIZE`. The initial peer setting permits any size within local capacity. An explicit zero permits only an empty field section, such as empty trailers. To encode that zero with `ConnSettings`, set `MaxHeaderListSizeSet` to true. [RFC 9113 §6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2)
+
+The input buffer accepts the configured `MaxFrameSize`. Each DATA loan reserves `min(MaxFrameSize, 65535)` payload bytes. The connection starts with 65,535 bytes of receive credit and replenishes that credit as data is consumed or returned. Size the stream, command and loan counts for the application's concurrency and memory budget.
+
+`Request`, `SendHeaders` and `SendData` validate the command and reserve all the space it needs before changing stream state. Errors leave the command unaccepted. Capacity that may return yields `iox.ErrWouldBlock`; a command exceeding fixed limits yields `ErrCapacity`. Accepted sources have been copied and may be reused immediately. Keep and return every ticket, or install OnComplete to return tickets after observing their results.
+
+Logical stream state includes accepted commands. This prevents output after an accepted END_STREAM even when that command is waiting for peer credit. Ticket completion follows all mapped bytes, including the final CONTINUATION. Written counts DATA bytes; WireWritten includes framing and partial progress on failure. Neither is peer receipt.
+
+Client concurrency stays reserved until final output completes or a reset closes the stream. Completed tickets and retained DATA alone do not occupy a concurrency slot. A lower MAX_CONCURRENT_STREAMS can park a request until capacity returns, including one whose first HEADERS are prepared and awaiting transport admission. The same ticket follows the request. A field block whose first HEADERS the transport accepted finishes before the SETTINGS acknowledgment. Input, output completion or a later settings change resumes eligible work.
+
+## Binding algorithm
+
+1. Preserve the unconsumed suffix from Input. ErrMore schedules another bounded step; ErrWouldBlock waits for additional input.
+2. Get NextOutput. Repeated calls return the same live capability.
+3. Check Ready immediately before submitting its borrowed Bytes to the host.
+4. If Ready returns false without an error, use Discard to return the DATA frame or request opening to its command and service other eligible output. If it returns an error, discard unadmitted output or settle an already admitted output after host release.
+5. On host rejection, retain the output and retry after the named capacity/readiness wake. Do not call Accept.
+6. On host admission, call Accept. It charges DATA send credit once and exposes advertised receive credit because the peer may reply before local completion is observed.
+7. After host release, call Advance with the exact written prefix and error. On a live connection, a bare or wrapped `iox.ErrWouldBlock` counts the prefix once. Retry only the remaining bytes. A fully written output completes immediately. A terminal write error aborts the connection.
+
+Peer RST_STREAM withdraws a response or trailer block whose first HEADERS still awaits transport admission. Ready and Accept return ErrStreamReset. The borrow remains readable until Discard, which settles the ticket with zero wire bytes. Once the transport accepts the first HEADERS, the sender finishes the contiguous CONTINUATION sequence on a live connection and accounts for the bytes written. Peer reset also withdraws private stream credit and pending reset output. Connection credit remains eligible. [RFC 9113 §4.3](https://www.rfc-editor.org/rfc/rfc9113.html#section-4.3) · [§6.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.4)
+
+A local `StreamRef.Reset` also withdraws private stream output. If the transport has yet to accept a client's opening HEADERS, the peer sees neither the request nor a reset. Once the transport accepts the opening, even before the first write receipt, the sender finishes the field block and sends RST_STREAM while the connection remains live. A reset on an established stream can still withdraw a later response or trailer block awaiting admission. Repeating the local reset preserves the first reset code.
+
+Peer GOAWAY can likewise withdraw a request opening. After withdrawing any encoded field block, the sender resynchronizes the HPACK tables in the next transmitted field block.
+
+Once the transport accepts a DATA frame, it must finish writing that frame or abort the connection. Withdrawing unadmitted DATA preserves send credit. Insufficient credit keeps the command pending. A terminal error completes it. The connection reserves separate control storage and terminates if that storage is exhausted.
+
+Preparing DATA leaves both send windows unchanged. Ready rechecks the complete payload against current credit immediately before host admission; Accept charges that payload once, even across fragmented completion. Incoming WINDOW_UPDATE and SETTINGS therefore enforce the 31-bit window limit directly. A stream update overflow resets that stream; connection update or SETTINGS overflow fails the connection.
+
+Several loan returns can produce one connection WINDOW_UPDATE, or separate increments if output is serviced between returns. Each received increment authorizes that many additional DATA bytes. Applications that depend on knowing when a particular group of returns has finished need an ordered application observation, such as a response issued after the group. [RFC 9113 §6.9](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9)
+
+The stream send window remains live while a queued final DATA frame awaits credit. It retires when the ordered host accepts the frame carrying END_STREAM or the stream is reset. A closed stream slot becomes available once its commands, exposed output, reset and callbacks settle. Completed tickets and retained DATA remain valid independently. In the standalone StreamMap, peer initial-window changes adjust open send directions and set the starting send credit for idle and future streams. The constructor sets local receive credit.
+
+## Input and guards
+
+The core owns partial frames and compressed field blocks. Decoded headers live through OnHeaders only. DATA bytes live through OnData. Retain copies them into a distinct loan. A retained loan owns its complete flow charge, including padding. Returning it restores connection credit while the parent is live. Only the original stream can recover stream credit, and only while its receive direction is open. A closed StreamRef can expire while its DATA loan is still readable.
+
+If an application holds a loan until another stream delivers a record, that stream needs enough shared credit to deliver the required prefix. A completed request on a third stream can demonstrate that the connection still services HEADERS while positive DATA waits for credit.
+
+Supply a known authority in `:authority` when calling Request. A Host-only direct request returns ErrHeaders before consuming a stream ID. The receiver accepts a regular HTTP request carrying Host when the pseudo-header is absent. Every supplied Host field must agree with the target host and port, including for negotiated Extended CONNECT. Comparison accepts differences in host case, equivalent IPv6 spellings and percent-encoding of unreserved name characters. Rejected peer requests still advance the compression context. [RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1)
+
+An empty or omitted port selects the default for HTTP, HTTPS, WS, WSS, CoAP and CoAPS. For other schemes, use consistent explicit or omitted ports in both fields, or supply only `:authority`. An authority-free target can omit both fields. [URI normalization](https://www.rfc-editor.org/rfc/rfc3986.html#section-6.2.3) · [WebSocket URIs](https://www.rfc-editor.org/rfc/rfc6455.html#section-3) · [CoAP URIs](https://www.rfc-editor.org/rfc/rfc7252.html#section-6)
+
+Ordinary CONNECT requires a host and an explicit decimal TCP destination port from 1 through 65535. Enclose an IPv6 literal in brackets. Each supplied Host field must name the same host and port as `:authority`. A conflicting field is refused at client admission. On receipt, the server resets the affected stream with PROTOCOL_ERROR. [RFC 9113 §§8.3.1 and 8.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1) · [RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6)
+
+Negotiated Extended CONNECT uses its protocol's target URI. Once a peer advertises Extended CONNECT, it stays enabled for that connection. Both the core and `ConnSettings.ApplySettings` reject a reversal. The WebSocket helper `ValidateConnectRequest` requires an HTTP or HTTPS scheme, an authority, and an absolute path with an optional query. It uses the same host and port comparison as other HTTP requests. [RFC 8441 §§3–5](https://www.rfc-editor.org/rfc/rfc8441.html#section-3)
+
+Request headers may carry a TE field whose value is the case-insensitive token `trailers`. Responses and trailer sections reject TE. The separate Trailer field can announce an eligible trailing field. [RFC 9113 §8.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.2)
+
+Ordinary 204 and 304 responses forbid trailing field sections. Local trailer admission returns ErrHeaders. An incoming forbidden trailer resets the affected stream before delivery. A 200 response with an empty body can carry trailers, and request trailers follow the request direction's state. [RFC 9110 §15.3.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.5) · [§15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5)
+
+A successful CONNECT response establishes the tunnel even when the response also carries END_STREAM. The requester may continue sending tunnel DATA until it closes its own direction. A server omits Content-Length on successful CONNECT, 1xx and 204 responses. A client ignores Content-Length on a successful CONNECT. Further HEADERS on an established tunnel cause a stream error. The receiver still decodes the field block so that a sibling can reference entries it added to the shared HPACK table. [RFC 9113 §8.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5) · [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
+
+`Options.Check(Event)` runs at request, header and DATA admission, decoded header and DATA delivery, and output resume. Event fields are borrowed for the check. Request admission has a zero Stream; Connection still identifies its core. Rejected delivery resets the stream. If the resume check fails, the core aborts the connection because skipping the remaining output could leave a partial frame or desynchronize the HPACK tables. These checks do not replace the native transport Policy.
+
+## Retirement
+
+Receiving peer GOAWAY refuses every local request whose first HEADERS the transport has yet to accept, even at the maximum last-stream ID. Previously opened streams within the peer's cutoff may continue. A local Drain allows requests already in the queue to finish opening until the peer sends GOAWAY. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
+
+A refusal callback may abort the connection. Its close cause takes precedence, and any output the binding already holds still needs settlement. Otherwise a nonzero peer GOAWAY code is available from `Conn.Input`, `Conn.Err` and `OnClose` as an immutable `GoAwayError`. For example, `errors.Is(err, zh2.GoAwayError(zh2.ErrCodeHTTP11Required))` identifies a peer requesting HTTP/1.1. A peer PROTOCOL_ERROR also matches `zh2.ErrProtocolError` through `errors.Is`. [HTTP/2 error codes](https://www.rfc-editor.org/rfc/rfc9113.html#section-7)
+
+If a connection error arrives while a graceful GOAWAY is borrowed, finish the original frame. On a writable transport, the next GOAWAY carries the error code. The parent closes when that frame is fully written. A terminal transport failure, explicit abort or expired drain deadline can close it earlier. [Successive GOAWAY frames](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
+
+Drain retains the first nonzero deadline. Tick supplies explicit owner time; it does not wait. Drained means GOAWAY, pending resets and accepted stream work are locally complete, allowing a binding to end transport output. Abort cancels remaining commands; it never reports unsent work as successful.
+
+The server's GOAWAY names the highest peer stream it admitted, or zero if it admitted none. An opening refused during drain or while all stream slots are occupied still advances HTTP/2 stream numbering. Its refusal leaves the cutoff unchanged, even if the first GOAWAY is still queued. A later admission before drain can advance the cutoff past an earlier refusal. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
+
+At EOF, an incomplete frame or field block produces ErrProtocolError. At a frame boundary, an unfinished stream or outstanding final stream command produces ErrClosed. This includes an accepted write or a partially emitted field block after peer reset. A completed ticket may still be held across a clean EOF. A terminal write receipt accounts its reported prefix and revokes the parent before OnComplete runs. The ticket retains the write result. Conn.Err and OnClose preserve the first recorded connection failure.
+
+Revoke is callback-free parent invalidation. A binding then services Abort, exact output release and NotifyClosed on its normal owner. Each started connection with an OnClose observer owes that observer one call. NotifyClosed delivers it with the original connection cause. Retired requires delivery of this notification and release of every output, ticket and loan before Reuse may change the parent incarnation. A provisioned connection can be reused before its first Start. Tickets and loans remain returnable after closure. Repeating Abort after eligible work has settled does not wake the owner. Output feedback and ticket or loan returns wake the remaining retirement work.
