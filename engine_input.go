@@ -111,6 +111,15 @@ func (c *Conn) fail(err error, code uint32) error {
 		return c.err
 	}
 	c.err, c.phase, c.goaway, c.goawayCode = err, ConnDraining, true, code
+	// Once the first HEADERS is accepted, finish its field block before GOAWAY.
+	// Other unadmitted command frames stay borrowed until Discard.
+	if out := &c.out; out.live && !out.accepted && out.kind == outCommand {
+		cmd := &c.commands[out.command]
+		if cmd.kind == FrameData || cmd.pos == 0 {
+			out.withdrawn = true
+			c.barrier = -1
+		}
+	}
 	for i := range c.streams {
 		if c.streams[i].used {
 			c.streams[i].stream.Reset()

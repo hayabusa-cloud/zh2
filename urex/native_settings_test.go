@@ -373,6 +373,88 @@ func TestNativeGoAwayDuringGracefulWrite(t *testing.T) {
 	}
 }
 
+func TestNativePeerErrorBeforeResponseAdmission(t *testing.T) {
+	t.Run("HEADERS", func(t *testing.T) { testPeerErrorBeforeResponse(t, false) })
+	t.Run("DATA", func(t *testing.T) { testPeerErrorBeforeResponse(t, true) })
+}
+
+func testPeerErrorBeforeResponse(t *testing.T, body bool) {
+	t.Helper()
+	const code = zh2.ErrCodeInternalError
+	p := oneOutputRecord(t)
+	var stream zh2.StreamRef
+	var ticket zh2.Ticket
+	var denyResume bool
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Policy: p, Check: p.Check, Core: zh2.Options{
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+		OnComplete: func(done zh2.Ticket) {
+			if done == ticket {
+				return
+			}
+			if r, _ := done.Observe(); r.Err == zh2.GoAwayError(code) {
+				denyResume = true
+			}
+			if err := done.Return(); err != nil {
+				t.Error(err)
+			}
+		},
+		Check: func(e zh2.Event) error {
+			if denyResume && e.Frontier == zh2.ResumeFrontier {
+				return zh2.ErrClosed
+			}
+			return nil
+		},
+	}}, nil)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return stream.Valid() })
+	core := stream.Connection()
+	headers := []zh2.Header{{Name: ":status", Value: "200"}}
+	if body {
+		if _, err := stream.SendHeaders(headers, false); err != nil {
+			t.Fatal(err)
+		}
+		if f := peerOutput(t, rt, peer); f.Type != zh2.FrameHeaders || f.StreamID != 1 {
+			t.Fatalf("response HEADERS: %+v", f)
+		}
+	}
+	release := holdOutputRecord(t, rt, b, p, core)
+	pressure := p.Stats().Pressure
+	if body {
+		ticket, err = stream.SendData([]byte("body"), false)
+	} else {
+		ticket, err = stream.SendHeaders(headers, false)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Failing the queued end of the response closes the application guard
+	// before the driver revisits the prepared frame.
+	if _, err := stream.SendData(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return p.Stats().Pressure > pressure })
+	peerInput(t, peer, zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(0, code))
+	poll(t, rt, func() bool { return denyResume })
+	release()
+
+	poll(t, rt, func() bool { r, ok := ticket.Observe(); return ok && r.Done })
+	if r, ok := ticket.Observe(); !ok || !r.Done || r.Err != zh2.GoAwayError(code) || r.WireWritten != 0 {
+		t.Errorf("response=%+v valid=%t", r, ok)
+	}
+	if err := ticket.Return(); err != nil {
+		t.Fatal(err)
+	}
+	f := peerOutput(t, rt, peer)
+	if last, reason, _, err := zh2.ParseGoAway(f); f.Type != zh2.FrameGoAway || err != nil || last != 1 || reason != code {
+		t.Errorf("first frame after peer error: type=%d last=%d code=%d err=%v", f.Type, last, reason, err)
+	}
+}
+
 func TestNativeEOFWithPendingFinalResponse(t *testing.T) {
 	p := oneOutputRecord(t)
 	var s zh2.StreamRef

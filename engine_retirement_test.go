@@ -24,6 +24,7 @@ func TestOutputWrappedWouldBlock(t *testing.T) {
 	}{
 		{"empty", 0, false}, {"partial", 10, false},
 		{"complete", 14, false}, {"revoked", 10, true},
+		{"revoked without progress", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := core(t, zh2.ClientRole, zh2.Options{Streams: 2, Commands: 2})
@@ -53,6 +54,9 @@ func TestOutputWrappedWouldBlock(t *testing.T) {
 			suffix := bytes.Clone(o.Bytes()[tc.prefix:])
 			if tc.revoke {
 				c.Revoke(closed)
+				if err := o.Discard(); err != zh2.ErrInvalidTransition {
+					t.Fatalf("discard before host release: %v", err)
+				}
 			}
 			err = o.Advance(tc.prefix, blocked)
 			r, ok := ticket.Observe()

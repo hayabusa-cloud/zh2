@@ -54,10 +54,11 @@ func (o Output) Bytes() []byte {
 	return o.conn.output[x.offset:x.n:x.n]
 }
 
-// Ready checks whether the transport may admit the prepared frame. A reduced
-// peer stream limit can park an opening, returning false and nil. Peer reset
-// withdraws private stream output with ErrStreamReset. A started field block
-// remains eligible through its final CONTINUATION.
+// Ready checks whether the transport may admit the prepared bytes. Insufficient
+// DATA credit or a reduced peer stream limit can return false and nil.
+// A stream reset or connection failure reports its error for withdrawn output
+// before the resume guard runs. A started field block retains its obligation
+// through the final CONTINUATION while the connection can write.
 func (o Output) Ready() (bool, error) {
 	x := o.lookup()
 	if x == nil {
@@ -80,16 +81,8 @@ func (o Output) Ready() (bool, error) {
 			c.Abort(err)
 			return false, err
 		}
-	}
-	if x.accepted {
-		return true, nil
-	}
-	if x.kind == outCommand && c.commands[x.command].kind == FrameData {
-		cmd := &c.commands[x.command]
-		if cmd.err != nil {
-			return false, cmd.err
-		}
-		if x.payload > 0 && (c.sendWindow < int32(x.payload) || c.streams[x.stream].stream.SendWindow.size < int32(x.payload)) {
+		if !x.accepted && cmd.kind == FrameData && x.payload > 0 &&
+			(c.sendWindow < int32(x.payload) || c.streams[x.stream].stream.SendWindow.size < int32(x.payload)) {
 			return false, nil
 		}
 	}
@@ -150,9 +143,12 @@ func (o Output) Accept() error {
 	return nil
 }
 
-// Advance consumes a reported prefix once. Errors matching [iox.ErrWouldBlock]
-// preserve the suffix. Any other error terminates the connection. n includes
-// HTTP/2 framing. A binding must wait for host release before advancing.
+// Advance records n newly confirmed wire bytes, including HTTP/2 framing,
+// after the host releases its borrow. On a live connection, when err is nil
+// or matches [iox.ErrWouldBlock], Advance returns [iox.ErrWouldBlock] if a
+// suffix remains in [Output.Bytes] and nil when this output is complete.
+// A terminal write error records n before closing the connection. Use
+// [Ticket.Observe] to check completion of a command that spans several outputs.
 func (o Output) Advance(n int, err error) error {
 	x := o.lookup()
 	if x == nil {
@@ -224,10 +220,12 @@ func (o Output) Advance(n int, err error) error {
 	return nil
 }
 
-// Discard retracts unadmitted output after Ready returned false or an error.
+// Discard retracts unadmitted output after [Output.Ready] returned false.
 // A blocked DATA frame or parked opening returns to its command so other
-// output can proceed. An error settles the command. A field block already
-// admitted to the transport must finish on a live parent.
+// output can proceed. A readiness error settles the affected command.
+// After [Output.Accept], Discard returns [ErrInvalidTransition] while the
+// output is live, even if no bytes have been written. Use [Output.Advance]
+// after host release.
 func (o Output) Discard() error {
 	x := o.lookup()
 	if x == nil {

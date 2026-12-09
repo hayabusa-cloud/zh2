@@ -22,13 +22,14 @@ A lower `SETTINGS_MAX_CONCURRENT_STREAMS` can park a request even after the core
 
 ## Binding algorithm
 
-1. Preserve the unconsumed suffix from Input. ErrMore schedules another bounded step; ErrWouldBlock waits for additional input.
-2. Get NextOutput. Repeated calls return the same live capability.
-3. Check Ready immediately before submitting its borrowed Bytes to the host.
-4. If Ready returns false without an error, use Discard to return the DATA frame or request opening to its command and service other eligible output. If it returns an error, discard unadmitted output or settle an already admitted output after host release.
-5. On host rejection, retain the output and retry after the named capacity/readiness wake. Do not call Accept.
-6. On host admission, call Accept. It charges DATA send credit once and exposes advertised receive credit because the peer may reply before local completion is observed.
-7. After host release, call Advance with the exact written prefix and error. On a live connection, a bare or wrapped `iox.ErrWouldBlock` counts the prefix once. Retry only the remaining bytes. A fully written output completes immediately. A terminal write error aborts the connection.
+1. Consume the byte count returned by `Input`. On `iox.ErrMore`, schedule the remaining input for another turn. On `iox.ErrWouldBlock`, wait for more input.
+2. Call `NextOutput`. It returns the same `Output` while that output is outstanding.
+3. Check `Ready` immediately before each submission of `Output.Bytes()`. If it returns `(false, nil)`, call `Discard` so other eligible output can proceed. If it returns an error, discard unadmitted output or settle admitted output after host release.
+4. If the host refuses a submission with `iox.ErrWouldBlock`, keep the output and recheck `Ready` when capacity returns. On a terminal refusal, call `Conn.Abort(err)`. Discard an output the host never admitted. If the host previously admitted this output and all earlier receipts have been accounted for, call `Advance(0, err)` for the refused submission.
+5. On host admission, call `Accept`. It charges DATA send credit once and exposes advertised receive credit. The peer may reply before the local write completes.
+6. When the host releases the bytes, call `Advance(n, err)` once with the wire byte count from that submission. On a live connection, if `err` is nil or matches `iox.ErrWouldBlock`, `Advance` returns nil when the whole output is confirmed. If bytes remain, it returns `iox.ErrWouldBlock` and `Output.Bytes()` exposes just that suffix. A terminal write error records the confirmed prefix before closing the connection.
+
+For example, if urex confirms the first 8,192 bytes of a DATA frame, nine of them are its frame header. For a command starting at that frame, the ticket reports `WireWritten == 8192` and `Written == 8183`. A terminal refusal of the next submission preserves both counts.
 
 Peer RST_STREAM withdraws a response or trailer block whose first HEADERS still awaits transport admission. Ready and Accept return ErrStreamReset. The borrow remains readable until Discard, which settles the ticket with zero wire bytes. Once the transport accepts the first HEADERS, the sender finishes the contiguous CONTINUATION sequence on a live connection and accounts for the bytes written. Peer reset also withdraws private stream credit and pending reset output. Connection credit remains eligible. [RFC 9113 §4.3](https://www.rfc-editor.org/rfc/rfc9113.html#section-4.3) · [§6.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.4)
 
@@ -73,6 +74,8 @@ Receiving peer GOAWAY refuses every local request whose first HEADERS the transp
 A refusal callback may abort the connection. Its close cause takes precedence, and any output the binding already holds still needs settlement. Otherwise a nonzero peer GOAWAY code is available from `Conn.Input`, `Conn.Err` and `OnClose` as an immutable `GoAwayError`. For example, `errors.Is(err, zh2.GoAwayError(zh2.ErrCodeHTTP11Required))` identifies a peer requesting HTTP/1.1. A peer PROTOCOL_ERROR also matches `zh2.ErrProtocolError` through `errors.Is`. [HTTP/2 error codes](https://www.rfc-editor.org/rfc/rfc9113.html#section-7)
 
 If a connection error arrives while a graceful GOAWAY is borrowed, finish the original frame. On a writable transport, the next GOAWAY carries the error code. The parent closes when that frame is fully written. A terminal transport failure, explicit abort or expired drain deadline can close it earlier. [Successive GOAWAY frames](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
+
+If the connection fails before the transport accepts a DATA frame or the first HEADERS of a field block, `Output.Ready` reports the error before calling the resume guard. Call `Discard` to release the frame. A withdrawn first HEADERS has zero wire bytes. A DATA ticket keeps the payload and wire counts from earlier confirmed frames in the same command. On a writable transport, finish an already accepted frame and any required CONTINUATIONs before sending the terminal GOAWAY. [RFC 9113 §4.3](https://www.rfc-editor.org/rfc/rfc9113.html#section-4.3)
 
 `Drain` wakes the binding when graceful shutdown starts and once more if a later call installs the first nonzero deadline. Subsequent calls keep that deadline. `Tick` checks the owner's time without waiting. `Drained` means GOAWAY, pending resets and accepted stream work are locally complete, allowing the binding to end transport output. `Abort` cancels remaining commands and reports unsent work as failed.
 

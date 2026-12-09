@@ -110,6 +110,151 @@ func TestGoAwayReceiptDuringDrain(t *testing.T) {
 	}
 }
 
+func TestPeerErrorGoAwayAtResponseAdmission(t *testing.T) {
+	const code = zh2.ErrCodeInternalError
+	want := zh2.GoAwayError(code)
+	for _, stage := range []string{"prepared", "accepted", "continuation"} {
+		t.Run(stage, func(t *testing.T) {
+			var stream zh2.StreamRef
+			var callbacks int
+			c := rawServer(t, zh2.Options{
+				HeaderBytes: 65536, HeaderBlockBytes: 131072,
+				OnHeaders:  func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+				OnComplete: func(zh2.Ticket) { callbacks++ },
+			})
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)); err != nil {
+				t.Fatal(err)
+			}
+			ticket, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}, {Name: "x-long", Value: strings.Repeat("v", 20000)}}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stage != "prepared" {
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			written := 0
+			if stage == "continuation" {
+				written = len(out.Bytes())
+				if err := out.Advance(written, nil); err != nil {
+					t.Fatal(err)
+				}
+				if out, err = c.NextOutput(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := bytes.Clone(out.Bytes())
+			if err := input(t, c, wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(0, code))); err != want {
+				t.Fatalf("peer GOAWAY returned %v, want %v", err, want)
+			}
+			if !bytes.Equal(before, out.Bytes()) || callbacks != 0 {
+				t.Fatal("connection failure released the outstanding output")
+			}
+			if stage == "prepared" {
+				if ready, err := out.Ready(); ready || err != want {
+					t.Fatalf("private HEADERS ready=%t err=%v, want false and %v", ready, err, want)
+				}
+				if err := out.Accept(); err != want {
+					t.Fatalf("admitting withdrawn HEADERS returned %v", err)
+				}
+				if err := out.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			frames := outputs(t, c)
+			if stage == "accepted" {
+				if len(frames) == 0 || frames[0].Type != zh2.FrameHeaders || frames[0].HasFlag(zh2.FlagEndHeaders) {
+					t.Fatal("missing the admitted first HEADERS")
+				}
+				written += 9 + len(frames[0].Payload)
+				frames = frames[1:]
+			}
+			if stage != "prepared" {
+				if len(frames) == 0 || frames[0].Type != zh2.FrameContinuation || !frames[0].HasFlag(zh2.FlagEndHeaders) {
+					t.Fatal("missing final CONTINUATION before GOAWAY")
+				}
+				written += 9 + len(frames[0].Payload)
+				frames = frames[1:]
+			}
+			if len(frames) != 1 || frames[0].Type != zh2.FrameGoAway {
+				t.Fatal("expected only the terminal GOAWAY after the field block")
+			}
+			if r, ok := ticket.Observe(); !ok || !r.Done || r.Err != want || r.WireWritten != written || callbacks != 1 {
+				t.Fatalf("response=%+v valid=%t, want %d wire bytes and one callback (got %d)", r, ok, written, callbacks)
+			}
+			if err := ticket.Return(); err != nil || !c.Retired() {
+				t.Fatalf("ticket return=%v retired=%t", err, c.Retired())
+			}
+		})
+	}
+}
+
+func TestPeerErrorGoAwayWithdrawsPrivateData(t *testing.T) {
+	const code = zh2.ErrCodeInternalError
+	want := zh2.GoAwayError(code)
+	deny := errors.New("resume denied")
+	var denyResume bool
+	c := core(t, zh2.ClientRole, zh2.Options{Check: func(e zh2.Event) error {
+		if denyResume && e.Frontier == zh2.ResumeFrontier {
+			return deny
+		}
+		return nil
+	}})
+	peerLimit(t, c, 1)
+	s, opening, err := c.Request(requestFields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if err := opening.Return(); err != nil {
+		t.Fatal(err)
+	}
+	const sent = zh2.DefaultMaxFrameSize
+	body, err := s.SendData(make([]byte, sent+1), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Advance(sent+9, nil); err != nil {
+		t.Fatal(err)
+	}
+	last, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := bytes.Clone(last.Bytes())
+	if err := input(t, c, wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(s.ID(), code))); err != want {
+		t.Fatalf("peer GOAWAY returned %v, want %v", err, want)
+	}
+	denyResume = true
+	if ready, err := last.Ready(); ready || err != want || c.Closed() {
+		t.Fatalf("withdrawn DATA ready=%t err=%v closed=%t", ready, err, c.Closed())
+	}
+	if err := last.Accept(); err != want || !bytes.Equal(last.Bytes(), before) {
+		t.Fatalf("withdrawn DATA admission=%v, bytes=%x", err, last.Bytes())
+	}
+	if err := last.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := body.Observe(); !ok || !r.Done || r.Err != want || r.Written != sent || r.WireWritten != sent+9 {
+		t.Fatalf("confirmed DATA prefix: %+v valid=%t", r, ok)
+	}
+	if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameGoAway {
+		t.Fatalf("expected terminal GOAWAY, got %v", fs)
+	}
+	if err := body.Return(); err != nil || !c.Retired() {
+		t.Fatalf("return=%v retired=%t", err, c.Retired())
+	}
+}
+
 func TestPeerGoAwayAbortDuringRefusal(t *testing.T) {
 	resets := 0
 	c := core(t, zh2.ClientRole, zh2.Options{Streams: 2, Commands: 2, OnComplete: returning(t),

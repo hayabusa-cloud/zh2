@@ -4,6 +4,8 @@ Import `code.hybscloud.com/zh2/urex` with an alias such as `h2urex`. Construct t
 
 The binding creates server cores for inbound admissions and client cores for outbound admissions. The `ByteStream` open hook associates the native endpoint with its HTTP/2 core. The driver checks `urex.ResumeFrontier` before starting that core. Filtered Accept or Connect observers do not suppress activation. Failed connects do not activate a core.
 
+If the opening bytes differ from `ClientPreface`, the server aborts its HTTP/2 core immediately. If those bytes match but a PING arrives in place of the initial SETTINGS, the core queues a GOAWAY with PROTOCOL_ERROR. The driver can send it while the transport remains writable.
+
 ByteStream OnData, OnReceipt and OnEnd belong to the native owner. On a started connection with an empty backlog, the binding parses borrowed input directly. It copies any unread bytes before the callback returns. Each driver turn feeds the core one contiguous span from the backlog, up to the configured frame quantum. A wrap keeps the driver ready for the next span. EOF reaches the core after all queued bytes. Header and DATA observations use the core callbacks, so ordinary Handler DATA filters are not protocol guards. Use Core.Check for stream policy.
 
 ## Policy and scheduling
@@ -16,9 +18,9 @@ Configure Residents, input capacity and core capacities together. InputBytes bou
 
 ## Output and ownership
 
-The core copies admitted commands and prepares protocol frames. The binding requests up to 16 KiB of the current frame for each ByteStream record. If a two-block draft would block, it tries an 8 KiB prefix. If one block is also unavailable, it keeps the prepared output and waits for a wake. Each accepted prefix belongs to the same HTTP/2 frame and command ticket. The binding rechecks Ready on the next attempt, so a lower peer stream limit can park a request while control frames proceed.
+The core copies admitted commands and prepares output. The binding requests up to 16 KiB of that output for each ByteStream record. If a two-block draft would block, it tries an 8 KiB prefix. If one block is also unavailable, it keeps the prepared output and waits for a wake. The binding rechecks `Ready` on the next attempt, so a lower peer stream limit can park a request while control frames proceed.
 
-A successful TrySend transfers the sealed record to urex. The binding advances the protocol cursor and returns the receipt once both Done and Released hold. A retryable TrySend refusal keeps the sealed record while the frame remains eligible. Withdrawing an unadmitted frame returns its record. A terminal send rejection returns the record and aborts the core.
+Each successful `TrySend` transfers one sealed record to urex and returns a native receipt. Once the receipt reports both `Done` and `Released`, the binding advances the core by the confirmed byte count and returns the receipt. One application command can span several such receipts and keeps one `zh2.Ticket` throughout. The connection preface and control frames use the same receipt path without consuming an application command slot. A retryable `TrySend` refusal keeps the sealed record while its output remains eligible. Withdrawing unadmitted output returns its record. A terminal send rejection returns the record and aborts the core.
 
 If the resume policy stops an accepted record, the command ticket reports the connection's cause once the host releases the record. Its final counts include bytes confirmed after the stop. An ordinary endpoint abort reports `urex.ErrClosed` on the stopped record.
 
@@ -28,17 +30,21 @@ For a deferred client request, save the `urex.Endpoint` returned by `binding.End
 
 On one urex connection, two callers can both finish writing their requests before either peer response arrives. Return each completed request ticket in `OnComplete` to restore command capacity. If `Binding.Request` refuses admission with `iox.ErrWouldBlock`, retry the same suspended send. Once admitted, keep its `StreamRef` to match the response.
 
-The [runnable HEAD example](../urex/response_session_test.go) uses a server that ends each response with its final HEADERS. During `OnHeaders`, the client copies the numeric status into application-owned state indexed by the full `StreamRef`. A `103 Early Hints` leaves the receive pending. A final reply to the other stream settles only that stream's wait. When the caller runs again, read its saved status before checking whether its HTTP/2 stream is still live. The callback's header fields expire on return.
+The [runnable HEAD example](../urex/response_session_test.go) uses a server that ends each response with its final HEADERS. During `OnHeaders`, the client copies the numeric status into application-owned state indexed by the full `StreamRef`. A `103 Early Hints` leaves the receive pending. A final reply to the other stream settles only that stream's wait. A caller can read its saved status after its HTTP/2 stream retires. The callback's header fields expire on return.
 
 Size the application's result storage for admitted calls whose replies have yet to be consumed. A single HTTP/2 stream slot can serve several requests successively while all their callers remain suspended.
 
-Each `sess` role sends, receives one status, and closes locally. `tempo.Both` keeps the two observations on the same owner. A `cove` guard checks permission at the receive, and `takt.AdvanceSuspension` advances the corresponding `kont` suspension. The other caller can keep using the connection. Applications that receive bodies or trailers choose when their own result is complete.
+Each `sess` role sends, receives one status, and closes locally. The urex owner feeds each status event to both observations paired by `tempo.Both`. Each observation records a final status only for its own stream. A `cove` guard checks permission at the receive, and `takt.AdvanceSuspension` advances the corresponding `kont` suspension. The other caller can keep using the connection. Applications that receive bodies or trailers choose when their own result is complete.
 
 Run the example on Linux with the standard Go toolchain.
 
 ```sh
 go test -run '^TestNativeResponseSessions$' ./urex
 ```
+
+If a response can end before its final headers, save the reset code in `OnReset`, including code zero. `StreamRef.Valid()` can still be true while the reset awaits output. In `OnClose`, record closure even when its cause is nil and stop updating stream results for that connection incarnation. A caller reads its saved reply or reset if present. All remaining callers can use the same close record.
+
+When the reply type of `sess.Recv` includes these alternatives, the dispatcher returns the selected value with a nil error to resume the caller. If the dispatcher returns `zh2.ErrStreamClosed` as its error, `takt.AdvanceSuspension` leaves the same suspension with the owner. Discard it if the application abandons that wait.
 
 ## Shutdown
 
