@@ -23,8 +23,9 @@ import (
 // server role; outbound connections use the client role. Core callbacks observe
 // both roles and may use Endpoint to obtain their exact transport admission.
 // Policy and Check must either both be supplied or both omitted. Check is
-// normally that policy's Check method, used at each driver resume. Custom
-// policy capacity returns must call Wake if they unblock this binding.
+// normally that policy's Check method. The binding calls it when the driver
+// resumes and before parsing borrowed input. Custom policy capacity returns
+// must call Wake if they unblock this binding.
 type Options struct {
 	Residents, Quantum, InputBytes int
 	Core                           zh2.Options
@@ -33,18 +34,21 @@ type Options struct {
 	DrainTimeout                   time.Duration
 }
 
+// ByteStream reserves one 8 KiB block per draft segment.
+const outputBlockBytes = 8 << 10
+const maxRecordBytes = 2 * outputBlockBytes
+
 type connection struct {
 	core                                                *zh2.Conn
 	endpoint                                            urex.Endpoint
 	conn                                                urex.Conn
 	used, started, revoked, inputEnd, outputEnd, ending bool
-	checking                                            bool
+	inPolicyCall, resumeDenied                          bool
 	closeCause                                          closecause.Pending
 	input                                               inputBacklog
 	output                                              zh2.Output
 	record                                              urex.Record
 	receipt                                             urex.Receipt
-	n                                                   int
 }
 
 // inputBacklog owns unread bytes after the ByteStream callback returns.
@@ -78,6 +82,13 @@ func (q *inputBacklog) consume(n int) {
 	if q.size == 0 || q.head == len(q.buf) {
 		q.head = 0
 	}
+}
+
+// feedInput consumes one contiguous span up to the core's frame budget.
+func (c *connection) feedInput(quantum int) error {
+	n, err := c.core.Input(c.input.first(), quantum)
+	c.input.consume(n)
+	return err
 }
 
 // Binding assembles one wire consumer and one bounded owner service. Its graph
@@ -149,7 +160,7 @@ func New(o Options) (*Binding, error) {
 		b.policy, b.check = p, p.Check
 	}
 	b.stream, err = urex.NewByteStream(urex.ByteStreamOptions{Residents: o.Residents,
-		Blocks: 4, Records: 2, InputBlocks: 2, MaxRecord: 16384,
+		Blocks: 4, Records: 2, InputBlocks: 2, MaxRecord: maxRecordBytes,
 		OnOpen: b.open, OnData: b.input, OnReceipt: func(urex.Receipt) { b.Wake() }, OnEnd: b.end})
 	if err != nil {
 		return nil, err
@@ -200,7 +211,8 @@ func (b *Binding) BoundRuntime() *urex.Runtime { return b.runtime }
 // Wake requests owner service after an application command or capacity return.
 func (b *Binding) Wake() { _ = b.driver.Wake() }
 
-// Endpoint returns the exact live native admission for a core.
+// Endpoint returns the current native admission for a borrowed core.
+// Save the endpoint in the callback to issue a request later with [Binding.Request].
 func (b *Binding) Endpoint(core *zh2.Conn) (urex.Endpoint, bool) {
 	for i := range b.conns {
 		c := &b.conns[i]
@@ -211,15 +223,24 @@ func (b *Binding) Endpoint(core *zh2.Conn) (urex.Endpoint, bool) {
 	return urex.Endpoint{}, false
 }
 
-// Connection returns the core bound to an exact native admission.
+// Connection returns the core currently attached to e. The pointer is borrowed
+// for that admission. A later admission can reuse the same core.
 func (b *Binding) Connection(e urex.Endpoint) (*zh2.Conn, bool) {
-	for i := range b.conns {
-		c := &b.conns[i]
-		if c.used && c.endpoint == e && !c.revoked {
-			return c.core, true
-		}
+	if c := b.find(e); c != nil && !c.revoked {
+		return c.core, true
 	}
 	return nil, false
+}
+
+// Request queues a client request on the exact endpoint captured at OnReady.
+// If e has no current attachment, it returns [zh2.ErrStale] and admits nothing.
+// A matching endpoint uses [zh2.Conn.Request]'s admission and ticket contract.
+func (b *Binding) Request(e urex.Endpoint, headers []zh2.Header, end bool) (zh2.StreamRef, zh2.Ticket, error) {
+	c, ok := b.Connection(e)
+	if !ok {
+		return zh2.StreamRef{}, zh2.Ticket{}, zh2.ErrStale
+	}
+	return c.Request(headers, end)
 }
 
 func (b *Binding) find(e urex.Endpoint) *connection {
@@ -261,6 +282,11 @@ func (b *Binding) input(e urex.Endpoint, chunk urex.StreamChunk) {
 	}
 	p := chunk.Bytes()
 	if c.started && c.input.size == 0 {
+		// ByteStream already checked the transport policy for this span.
+		if b.opts.Check != nil && !b.canResume(c) {
+			b.Wake()
+			return
+		}
 		n, err := c.core.Input(p, b.opts.Quantum)
 		p = p[n:]
 		if err != nil && err != iox.ErrMore && err != iox.ErrWouldBlock {
@@ -284,6 +310,16 @@ func (b *Binding) end(e urex.Endpoint, d urex.Direction) {
 	} else {
 		c.outputEnd = true
 	}
+	if c.inputEnd && c.outputEnd && c.started && !c.revoked {
+		// ByteStream can finalize the parent as soon as this hook returns.
+		// Finish the owned suffix under the usual per-quantum resume check.
+		for c.input.size != 0 && b.canResume(c) {
+			if iox.IsFailure(c.feedInput(b.opts.Quantum)) {
+				break
+			}
+		}
+		c.core.InputEnd()
+	}
 	b.Wake()
 }
 
@@ -294,7 +330,7 @@ func (b *Binding) FinalizeConn(conn urex.Conn) {
 		c := &b.conns[i]
 		if c.used && c.conn == conn && !c.revoked {
 			c.revoked = true
-			if c.checking {
+			if c.inPolicyCall {
 				c.core.Revoke(&c.closeCause)
 			} else {
 				c.core.Revoke(zh2.ErrClosed)

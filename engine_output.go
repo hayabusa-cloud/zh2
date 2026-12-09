@@ -288,7 +288,7 @@ func (c *Conn) NextOutput() (Output, error) {
 		put(SettingsInitialWindowSize, uint32(c.opts.InitialWindow))
 		put(SettingsMaxFrameSize, uint32(c.opts.MaxFrameSize))
 		put(SettingsMaxHeaderListSize, uint32(c.opts.HeaderBytes))
-		if c.opts.EnableConnect {
+		if c.role == ServerRole && c.opts.EnableConnect {
 			put(SettingsEnableConnectProtocol, 1)
 		}
 		x.kind, x.n = outSettings, EncodeFrame(c.output, FrameSettings, 0, 0, payload)
@@ -311,47 +311,50 @@ func (c *Conn) NextOutput() (Output, error) {
 		binary.BigEndian.PutUint32(c.output[9:], uint32(x.credit))
 		x.n = EncodeFrame(c.output, FrameWindowUpdate, 0, 0, c.output[9:13])
 	default:
-		for i := range c.streams {
-			s := &c.streams[i]
-			if !s.used {
-				continue
-			}
-			if s.resetPending {
-				x.kind, x.stream = outReset, i
-				binary.BigEndian.PutUint32(c.output[9:], s.resetCode)
-				x.n = EncodeFrame(c.output, FrameRSTStream, 0, s.stream.ID, c.output[9:13])
-				break
-			}
-			if s.credit > 0 && s.stream.canRecvData() {
-				x.kind, x.stream, x.credit = outStreamCredit, i, s.credit
-				s.credit = 0
-				binary.BigEndian.PutUint32(c.output[9:], uint32(x.credit))
-				x.n = EncodeFrame(c.output, FrameWindowUpdate, 0, s.stream.ID, c.output[9:13])
-				break
-			}
-		}
-		if x.kind == 0 {
-			candidate := c.nextCommand()
-			if candidate < 0 {
-				return Output{}, iox.ErrWouldBlock
-			}
-			return c.prepareCommand(candidate, x)
+		kind, slot := c.nextStreamOutput()
+		switch kind {
+		case outCommand:
+			return c.prepareCommand(slot, x)
+		case outReset:
+			s := &c.streams[slot]
+			x.kind, x.stream = outReset, slot
+			binary.BigEndian.PutUint32(c.output[9:], s.resetCode)
+			x.n = EncodeFrame(c.output, FrameRSTStream, 0, s.stream.ID, c.output[9:13])
+		case outStreamCredit:
+			s := &c.streams[slot]
+			x.kind, x.stream, x.credit = outStreamCredit, slot, s.credit
+			s.credit = 0
+			binary.BigEndian.PutUint32(c.output[9:], uint32(x.credit))
+			x.n = EncodeFrame(c.output, FrameWindowUpdate, 0, s.stream.ID, c.output[9:13])
+		default:
+			return Output{}, iox.ErrWouldBlock
 		}
 	}
 	c.out = x
 	return Output{c, c.generation, x.generation}, nil
 }
 
-// Select the oldest enabled per-stream head, independently of slot reuse.
-func (c *Conn) nextCommand() int {
+// A stream control takes priority over every command. Among eligible command
+// heads, the oldest admission wins regardless of stream or ticket slot reuse.
+func (c *Conn) nextStreamOutput() (kind uint8, slot int) {
 	candidate := -1
 	limitChecked, openingBlocked := false, false
-	for i := range c.commands {
-		cmd := &c.commands[i]
-		if !cmd.used || cmd.done || cmd.prev != 0 {
+	for i := range c.streams {
+		s := &c.streams[i]
+		if !s.used {
 			continue
 		}
-		s := &c.streams[cmd.stream]
+		if s.resetPending {
+			return outReset, i
+		}
+		if s.credit > 0 && s.stream.canRecvData() {
+			return outStreamCredit, i
+		}
+		if s.commandHead == 0 {
+			continue
+		}
+		head := int(s.commandHead) - 1
+		cmd := &c.commands[head]
 		if cmd.kind == FrameData && cmd.pos < len(cmd.data) && (c.sendWindow <= 0 || s.stream.SendWindow.size <= 0) {
 			continue
 		}
@@ -365,10 +368,13 @@ func (c *Conn) nextCommand() int {
 			}
 		}
 		if candidate < 0 || cmd.order < c.commands[candidate].order {
-			candidate = i
+			candidate = head
 		}
 	}
-	return candidate
+	if candidate >= 0 {
+		return outCommand, candidate
+	}
+	return 0, -1
 }
 
 func (c *Conn) unopenedRequests() bool {

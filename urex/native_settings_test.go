@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,10 +21,15 @@ import (
 
 func oneOutputRecord(t *testing.T) *urex.Policy[struct{}] {
 	t.Helper()
+	return outputPolicy(t, 6)
+}
+
+func outputPolicy(t *testing.T, outputBlocks int, rules ...urex.PolicyRule[struct{}]) *urex.Policy[struct{}] {
+	t.Helper()
 	p, err := urex.NewPolicy(urex.PolicyOptions[struct{}]{
 		Residents: 1, Inbound: 1, Outbound: 1, Reservations: 16, ControlReservations: 4,
-		Budget:         urex.Resources{Bytes: 65536, Blocks: 8, Records: 1, Spans: 8, Requests: 8, Receipts: 4, Waiters: 4},
-		ControlReserve: urex.Resources{Requests: 2}, Observations: 32,
+		Budget:         urex.Resources{Bytes: 65536, Blocks: 2 + outputBlocks, Records: 1, Spans: 8, Requests: 8, Receipts: 4, Waiters: 4},
+		ControlReserve: urex.Resources{Requests: 2}, Observations: 32, Rules: rules,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,6 +115,108 @@ func peerInput(t *testing.T, peer net.Conn, typ, flags uint8, id uint32, payload
 	n, err := peer.Write(p)
 	if err != nil || n != len(p) {
 		t.Fatalf("peer wrote %d/%d: %v", n, len(p), err)
+	}
+}
+
+func peerGET(t *testing.T, rt *urex.Runtime, peer net.Conn) {
+	t.Helper()
+	if _, err := peer.Write(zh2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	peerInput(t, peer, zh2.FrameSettings, 0, 0, nil)
+	for range 2 {
+		if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings {
+			t.Fatalf("opening frame type %d", f.Type)
+		}
+	}
+	peerInput(t, peer, zh2.FrameSettings, zh2.FlagACK, 0, nil)
+	fields := []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}}
+	peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 1, zh2.NewHpackEncoder(4096).Encode(nil, fields))
+}
+
+func TestNativeDataRecordCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		blocks   int
+		releases []uint64
+	}{{"one block", 1, []uint64{1, 1, 1}}, {"two blocks", 2, []uint64{2, 1}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := outputPolicy(t, tc.blocks)
+			var stream zh2.StreamRef
+			var body zh2.Ticket
+			var result zh2.Result
+			completions := 0
+			rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Policy: policy, Check: policy.Check, Core: zh2.Options{
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+				OnComplete: func(tk zh2.Ticket) {
+					if tk == body {
+						result, _ = tk.Observe()
+						completions++
+					}
+					if err := tk.Return(); err != nil {
+						t.Error(err)
+					}
+				},
+			}}, nil)
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			peerGET(t, rt, peer)
+			poll(t, rt, func() bool { return stream.Valid() })
+			if _, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false); err != nil {
+				t.Fatal(err)
+			}
+			if f := peerOutput(t, rt, peer); f.Type != zh2.FrameHeaders {
+				t.Fatalf("response frame type %d", f.Type)
+			}
+			poll(t, rt, func() bool { return policy.Stats().Used.Records == 0 })
+			endpoint, ok := binding.Endpoint(stream.Connection())
+			if !ok {
+				t.Fatal("missing endpoint")
+			}
+			hold, err := policy.Reserve(endpoint, urex.Resources{Blocks: tc.blocks})
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := make([]byte, 16<<10)
+			for i := range payload {
+				payload[i] = byte(i ^ (i >> 8))
+			}
+			pressure := policy.Stats().Pressure
+			body, err = stream.SendData(payload, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return policy.Stats().Pressure > pressure })
+			if r, live := body.Observe(); !live || r.Done || r.Written != 0 || r.WireWritten != 0 {
+				t.Fatalf("blocked DATA receipt %+v, valid=%t", r, live)
+			}
+			var observations [32]urex.Observation
+			policy.DrainObservations(observations[:])
+			if err := hold.Return(); err != nil {
+				t.Fatal(err)
+			}
+			binding.Wake()
+			frame := peerOutput(t, rt, peer)
+			if frame.Type != zh2.FrameData || frame.StreamID != 1 || frame.Flags != zh2.FlagEndStream || !bytes.Equal(frame.Payload, payload) {
+				t.Fatalf("DATA on wire: type=%d stream=%d flags=%x bytes=%d", frame.Type, frame.StreamID, frame.Flags, len(frame.Payload))
+			}
+			poll(t, rt, func() bool { return completions != 0 })
+			if completions != 1 || result != (zh2.Result{Done: true, Released: true, Written: len(payload), WireWritten: len(payload) + 9}) {
+				t.Fatalf("%d DATA receipts, result %+v", completions, result)
+			}
+			var releases []uint64
+			for _, observation := range observations[:policy.DrainObservations(observations[:])] {
+				if observation.Kind == urex.ReleaseObservation {
+					releases = append(releases, observation.Count)
+				}
+			}
+			if !slices.Equal(releases, tc.releases) {
+				t.Fatalf("released blocks by record %v, want %v", releases, tc.releases)
+			}
+		})
 	}
 }
 

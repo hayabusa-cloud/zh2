@@ -14,12 +14,11 @@ type streamSlot struct {
 	localOpened, localEnded     bool // ordered host has admitted the opening HEADERS or local END_STREAM
 	noResponseTrailers          bool
 	pins                        int
-	head                        bool
+	head, resetPending          bool
 	remoteLength, received      int64
 	localLength, sent           int64
 	credit                      int32
-	commandTail                 uint16 // unfinished command slot plus one, zero when empty
-	resetPending                bool
+	commandHead, commandTail    uint16 // unfinished command slots plus one, zero when empty
 	resetCode                   uint32
 }
 
@@ -112,6 +111,16 @@ func (c *Conn) allocateStream(id uint32) int {
 		return i
 	}
 	return -1
+}
+
+func (c *Conn) pinStream(s *streamSlot) {
+	s.pins++
+	c.holds++
+}
+
+func (c *Conn) unpinStream(s *streamSlot) {
+	s.pins--
+	c.holds--
 }
 
 func (c *Conn) reap(i int) {

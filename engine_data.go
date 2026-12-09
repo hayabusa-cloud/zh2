@@ -45,6 +45,7 @@ func (d DataChunk) Retain() (DataLoan, error) {
 	x := &c.loans[i]
 	c.freeLoan = x.nextFree
 	x.used, x.generation = true, x.generation+1
+	c.holds++
 	x.n, x.credit, x.stream = copy(x.data, d.data), d.credit, int(d.stream)
 	x.streamGeneration = c.streams[d.stream].generation
 	c.borrowRetained = true
@@ -89,6 +90,7 @@ func (d DataLoan) Return() error {
 	}
 	c := d.conn
 	x.used = false
+	c.holds--
 	if x.generation != ^uint64(0) {
 		x.nextFree = c.freeLoan
 		c.freeLoan = uint16(d.slot)

@@ -7,7 +7,9 @@
 package urex_test
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -17,6 +19,124 @@ import (
 	"code.hybscloud.com/zh2"
 	h2urex "code.hybscloud.com/zh2/urex"
 )
+
+func TestNativeRetirementDuringData(t *testing.T) {
+	for _, when := range []string{"inside callback", "after callback"} {
+		t.Run(when, func(t *testing.T) {
+			var core *zh2.Conn
+			var held zh2.DataLoan
+			var firstRequest, delivered bool
+			p := oneOutputRecord(t)
+			rt, _ := nativeWith(t, h2urex.Options{Residents: 1, Policy: p, Check: p.Check, Core: zh2.Options{
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+					if s.ID() == 1 {
+						firstRequest = true
+					}
+				},
+				OnData: func(s zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
+					core = s.Connection()
+					core.Abort(zh2.ErrClosed)
+					if !core.Closed() || core.Retired() {
+						t.Errorf("before retain: closed=%t retired=%t", core.Closed(), core.Retired())
+					}
+					var err error
+					held, err = chunk.Retain()
+					if err != nil || string(held.Bytes()) != "edit" {
+						t.Fatalf("retain: bytes=%q err=%v", held.Bytes(), err)
+					}
+					if when == "inside callback" {
+						if err := held.Return(); err != nil {
+							t.Fatal(err)
+						}
+						if core.Retired() {
+							t.Error("retired while the callback still held its input")
+						}
+					}
+					delivered = true
+				},
+			}}, nil)
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			peerGET(t, rt, peer)
+			poll(t, rt, func() bool { return firstRequest && p.Stats().Used.Records == 0 })
+			fields := []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/edit"}}
+			peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders, 3, zh2.NewHpackEncoder(4096).Encode(nil, fields))
+			peerInput(t, peer, zh2.FrameData, zh2.FlagEndStream, 3, []byte("edit"))
+			poll(t, rt, func() bool { return delivered })
+			if when == "after callback" {
+				if core.Retired() || string(held.Bytes()) != "edit" {
+					t.Errorf("held loan: retired=%t bytes=%q", core.Retired(), held.Bytes())
+				}
+				if err := held.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !core.Retired() {
+				t.Error("closed parent remained busy after callback and loan return")
+			}
+		})
+	}
+}
+
+func TestNativeDrainedEndNotifications(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail []byte
+		want error
+	}{
+		{"complete", nil, nil},
+		{"partial frame", []byte{0, 0, 8}, zh2.ErrProtocolError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var core *zh2.Conn
+			var cause error
+			closes := 0
+			rt, binding := native(t, zh2.Options{
+				OnReady: func(c *zh2.Conn) { core = c },
+				OnClose: func(_ *zh2.Conn, err error) { closes++; cause = err },
+			})
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			if _, err := peer.Write(zh2.ClientPreface); err != nil {
+				t.Fatal(err)
+			}
+			peerInput(t, peer, zh2.FrameSettings, 0, 0, nil)
+			poll(t, rt, func() bool { return core != nil })
+			endpoint, ok := binding.Endpoint(core)
+			if !ok {
+				t.Fatal("missing HTTP/2 endpoint")
+			}
+			opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := core.Drain(time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, core.Drained)
+			// Output shutdown is queued. Put the parser at the exact EOF boundary
+			// and end input before the runtime can deliver the output-end hook.
+			if len(tc.tail) > 0 {
+				if n, err := core.Input(tc.tail, 1); n != len(tc.tail) || err != iox.ErrWouldBlock {
+					t.Fatalf("partial frame consumed %d bytes, err=%v", n, err)
+				}
+			}
+			if err := opts.Stream.End(endpoint, urex.Input); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return closes > 0 })
+			if closes != 1 || cause != tc.want || core.Err() != tc.want || !core.Retired() {
+				t.Fatalf("close=%v, calls=%d, core.Err()=%v, retired=%t, want %v", cause, closes, core.Err(), core.Retired(), tc.want)
+			}
+		})
+	}
+}
 
 func TestNativeResumeCloseCause(t *testing.T) {
 	mapped := errors.New("application resume policy")
@@ -88,6 +208,106 @@ func TestNativeResumeCloseCause(t *testing.T) {
 			core.NotifyClosed()
 			if closes != 1 || cause != tc.want || core.Err() != tc.want {
 				t.Fatalf("OnClose=%v (%d calls), Conn.Err=%v, want %v", cause, closes, core.Err(), tc.want)
+			}
+		})
+	}
+}
+
+func TestNativeOutputCloseCause(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire int
+		want error
+	}{
+		{"send refusal", 0, urex.ErrPolicyGuard},
+		{"send refusal after prefix", 8192, urex.ErrPolicyGuard},
+		{"reservation deadline", 0, urex.ErrDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var headers, body zh2.Ticket
+			var stream zh2.StreamRef
+			var endpoint urex.Endpoint
+			var cause error
+			var completed, closed int
+			armed := false
+			p := outputPolicy(t, 1, urex.PolicyRule[struct{}]{At: urex.SendFrontier, Check: func(urex.PolicyView[struct{}]) bool {
+				if !armed || tc.want != urex.ErrPolicyGuard {
+					return true
+				}
+				r, _ := body.Observe()
+				return r.WireWritten < tc.wire
+			}})
+			rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Policy: p, Check: p.Check, Core: zh2.Options{
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+				OnComplete: func(tk zh2.Ticket) {
+					switch tk {
+					case headers:
+						armed = true
+						if tc.want == urex.ErrDeadline {
+							// The owner has checked resume and will next reserve DATA.
+							if err := p.Deadline(endpoint, time.Now().Add(-time.Second)); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := tk.Return(); err != nil {
+							t.Fatal(err)
+						}
+					case body:
+						completed++
+					}
+				},
+				OnClose: func(_ *zh2.Conn, err error) { closed++; cause = err },
+			}}, nil)
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			peerGET(t, rt, peer)
+			poll(t, rt, func() bool { return stream.Valid() })
+			core := stream.Connection()
+			var ok bool
+			if endpoint, ok = binding.Endpoint(core); !ok {
+				t.Fatal("missing HTTP/2 endpoint")
+			}
+			headers, err = stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := bytes.Repeat([]byte("response"), 2048)
+			body, err = stream.SendData(payload, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, held := body.Observe(); held {
+					_ = body.Return()
+				}
+			})
+			if f := peerOutput(t, rt, peer); f.Type != zh2.FrameHeaders || f.StreamID != 1 {
+				t.Fatalf("response headers: %+v", f)
+			}
+			wire := pollPeer(t, rt, func() ([]byte, error) { return io.ReadAll(peer) })
+			frame := make([]byte, zh2.FrameSize(len(payload)))
+			zh2.EncodeFrame(frame, zh2.FrameData, zh2.FlagEndStream, 1, payload)
+			if !bytes.Equal(wire, frame[:tc.wire]) {
+				t.Errorf("peer received %d bytes, want exact %d-byte DATA prefix", len(wire), tc.wire)
+			}
+			poll(t, rt, func() bool { return closed != 0 })
+			core.NotifyClosed()
+			want := zh2.Result{Done: true, Released: true, WireWritten: tc.wire, Written: max(0, tc.wire-9), Err: tc.want}
+			if r, ok := body.Observe(); !ok || r != want || completed != 1 {
+				t.Errorf("DATA result %+v, valid=%t notifications=%d, want %+v", r, ok, completed, want)
+			}
+			if closed != 1 || cause != tc.want || core.Err() != tc.want || core.Retired() {
+				t.Errorf("close=%v calls=%d core.Err()=%v retired=%t, want %v with ticket held", cause, closed, core.Err(), core.Retired(), tc.want)
+			}
+			if err := body.Return(); err != nil || !core.Retired() {
+				t.Fatalf("final ticket return=%v retired=%t", err, core.Retired())
+			}
+			poll(t, rt, func() bool { return p.Stats().Residents == 0 })
+			if _, live := binding.Connection(endpoint); live || p.Stats().Used != (urex.Resources{}) {
+				t.Errorf("retired endpoint live=%t resources=%+v", live, p.Stats().Used)
 			}
 		})
 	}

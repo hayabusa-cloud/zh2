@@ -524,12 +524,15 @@ func (c *Conn) receiveHeaders(f Frame) error {
 	if err := c.check(c.ref(i), ReceiveHeadersFrontier, c.headers, nil); err != nil {
 		return c.streamError(f.StreamID, ErrCodeCancel)
 	}
-	s.pins++
 	if c.opts.OnHeaders != nil {
+		c.pinStream(s)
 		c.opts.OnHeaders(c.ref(i), c.headers, c.blockEnd)
+		c.unpinStream(s)
 	}
-	s.pins--
 	c.reap(i)
+	if !s.used && !c.Closed() {
+		c.wake()
+	}
 	return nil
 }
 
@@ -589,20 +592,23 @@ func (c *Conn) receiveData(f Frame) error {
 	}
 	c.borrow++
 	c.borrowRetained = false
-	s.pins++
 	if c.opts.OnData != nil {
+		c.pinStream(s)
 		chunk := DataChunk{
 			conn: c, parent: c.generation, borrow: c.borrow,
 			data: p.Data, credit: credit, stream: uint16(i),
 		}
 		c.opts.OnData(c.ref(i), chunk, end)
+		c.unpinStream(s)
 	}
-	s.pins--
 	c.borrow++
+	c.reap(i)
 	if !c.borrowRetained {
 		c.returnCredit(i, credit)
+	} else if !s.used && !c.Closed() {
+		// A retained final DATA frame holds credit after the stream slot is free.
+		c.wake()
 	}
-	c.reap(i)
 	return nil
 }
 

@@ -68,6 +68,7 @@ func (t Ticket) Return() error {
 	}
 	clear(x.headers)
 	x.used = false
+	t.conn.holds--
 	x.data, x.headers = x.data[:0], x.headers[:0]
 	t.conn.wake()
 	return nil
@@ -96,9 +97,12 @@ func (c *Conn) reserveCommand(slot, stream int, kind uint8, end bool) *command {
 	c.serial++
 	*x = command{used: true, generation: gen, stream: uint16(stream), streamGeneration: s.generation, prev: s.commandTail,
 		kind: kind, end: end, data: data, headers: headers, order: c.serial}
+	c.holds++
 	s.commandTail = uint16(slot + 1)
 	if x.prev != 0 {
 		c.commands[x.prev-1].next = s.commandTail
+	} else {
+		s.commandHead = s.commandTail
 	}
 	return x
 }
@@ -114,6 +118,8 @@ func (c *Conn) complete(i int, err error) {
 	// ticket to a completion callback, which may immediately reuse its slot.
 	if x.prev != 0 {
 		c.commands[x.prev-1].next = x.next
+	} else {
+		s.commandHead = x.next
 	}
 	if x.next != 0 {
 		c.commands[x.next-1].prev = x.prev

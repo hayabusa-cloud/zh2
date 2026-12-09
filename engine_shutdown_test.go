@@ -283,6 +283,54 @@ func TestCoreGoAwayLastStreamNeverIncreases(t *testing.T) {
 	}
 }
 
+func TestCoreDrainWakesOnlyForNewWork(t *testing.T) {
+	for _, initiator := range []string{"local", "peer"} {
+		t.Run(initiator, func(t *testing.T) {
+			wakes := 0
+			c := rawServer(t, zh2.Options{Wake: func() { wakes++ }})
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)); err != nil {
+				t.Fatal(err)
+			}
+			wakes = 0
+			if initiator == "peer" {
+				peerGoAway(t, c, 0)
+			} else if err := c.Drain(time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			if wakes != 1 {
+				t.Fatalf("entering drain produced %d wakes, want 1", wakes)
+			}
+			if frames := outputs(t, c); len(frames) != 1 || frames[0].Type != zh2.FrameGoAway || c.Drained() {
+				t.Fatalf("expected one GOAWAY while stream 1 awaits its response, got %+v", frames)
+			}
+
+			checkDrain := func(deadline time.Time, wantWakes int) {
+				t.Helper()
+				wakes = 0
+				if err := c.Drain(deadline); err != nil || wakes != wantWakes {
+					t.Errorf("Drain(%v) produced %d wakes and %v, want %d wakes and nil", deadline, wakes, err, wantWakes)
+				}
+			}
+			checkDrain(time.Time{}, 0)
+			due := time.Unix(100, 0)
+			checkDrain(due, 1)
+			checkDrain(time.Time{}, 0)
+			checkDrain(due.Add(-time.Second), 0)
+			checkDrain(due.Add(time.Second), 0)
+			if c.Deadline() != due {
+				t.Fatalf("deadline = %v, want %v", c.Deadline(), due)
+			}
+			if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+				t.Fatalf("idle drain output = %v, want ErrWouldBlock", err)
+			}
+			c.Tick(due)
+			if !c.Closed() || c.Err() != zh2.ErrDeadline {
+				t.Fatalf("at first deadline: closed=%t err=%v", c.Closed(), c.Err())
+			}
+		})
+	}
+}
+
 func TestCoreDrainedWaitsForResetOutput(t *testing.T) {
 	var stream zh2.StreamRef
 	c := rawServer(t, zh2.Options{OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s }})

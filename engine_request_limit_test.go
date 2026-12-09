@@ -14,6 +14,35 @@ import (
 	"code.hybscloud.com/zh2"
 )
 
+func TestExtendedConnectAdvertisement(t *testing.T) {
+	for _, role := range []zh2.Role{zh2.ClientRole, zh2.ServerRole} {
+		for _, enabled := range []bool{false, true} {
+			c := core(t, role, zh2.Options{EnableConnect: enabled})
+			frames := outputs(t, c)
+			if len(frames) != 1 || frames[0].Type != zh2.FrameSettings {
+				t.Fatalf("role=%d enabled=%t: initial frames %v", role, enabled, frames)
+			}
+			settings, err := zh2.ParseSettings(frames[0].Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var offers []uint32
+			for _, s := range settings {
+				if s.ID == zh2.SettingsEnableConnectProtocol {
+					offers = append(offers, s.Value)
+				}
+			}
+			if role == zh2.ServerRole && enabled {
+				if !slices.Equal(offers, []uint32{1}) {
+					t.Fatalf("enabled server advertised %v", offers)
+				}
+			} else if len(offers) != 0 {
+				t.Fatalf("role=%d enabled=%t advertised %v", role, enabled, offers)
+			}
+		}
+	}
+}
+
 func TestPreparedOpeningLosesPeerCapacity(t *testing.T) {
 	c := core(t, zh2.ClientRole, zh2.Options{})
 	peerLimit(t, c, 1)

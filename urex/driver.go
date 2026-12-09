@@ -14,25 +14,30 @@ import (
 	"code.hybscloud.com/zh2"
 )
 
-// A policy can finalize its connection before Check returns its reason.
-func (b *Binding) canResume(c *connection) bool {
-	c.checking = true
-	err := b.check(c.endpoint, urex.ResumeFrontier)
-	c.checking = false
+// A native policy operation can finalize this resident before returning its cause.
+func (c *connection) finishPolicyCall(err error) {
+	c.inPolicyCall = false
 	if c.revoked {
-		c.closeCause.Cause = err
 		if err == nil {
-			c.closeCause.Cause = zh2.ErrClosed
+			err = zh2.ErrClosed
 		}
-		return false
+		c.closeCause.Cause = err
 	}
+}
+
+func (b *Binding) canResume(c *connection) bool {
+	c.inPolicyCall = true
+	err := b.check(c.endpoint, urex.ResumeFrontier)
+	c.finishPolicyCall(err)
 	if err != nil {
-		c.core.Revoke(err)
-		_ = b.stream.Abort(c.endpoint)
-		c.revoked = true
-		return false
+		c.resumeDenied = true
+		if !c.revoked {
+			c.core.Revoke(err)
+			_ = b.stream.Abort(c.endpoint)
+			c.revoked = true
+		}
 	}
-	return true
+	return !c.revoked
 }
 
 func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
@@ -53,23 +58,28 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			_ = c.core.Start()
 			c.started = true
 		}
-		if !stopping && !c.revoked {
-			b.canResume(c)
-		}
 		if c.receipt != (urex.Receipt{}) {
+			if !stopping && !c.revoked {
+				b.canResume(c)
+			}
 			result, ok := c.receipt.Observe()
 			if ok && result.Done && result.Released {
+				if c.resumeDenied && result.Err == urex.ErrClosed {
+					// The resume policy stopped this record. Host release fixes its final byte count.
+					result.Err = c.core.Err()
+				}
 				_ = c.output.Advance(result.Written, result.Err)
 				_ = c.receipt.Return()
 				c.receipt = urex.Receipt{}
 				c.output = zh2.Output{}
 			}
 		}
-		if c.started && !c.revoked && !stopping {
+		// A pending receipt keeps the check above. Settling it can run
+		// OnComplete, which may change policy before the next parser quantum.
+		if c.started && !c.revoked && !stopping && !c.core.Closed() && (c.receipt != (urex.Receipt{}) || b.canResume(c)) {
 			if c.input.size > 0 && c.core.Err() == nil {
 				// One span per turn preserves the frame budget across a buffer wrap.
-				n, _ := c.core.Input(c.input.first(), b.opts.Quantum)
-				c.input.consume(n)
+				c.feedInput(b.opts.Quantum)
 				state.Ready = state.Ready || c.input.size > 0
 			}
 			if c.inputEnd && c.input.size == 0 {
@@ -83,17 +93,20 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			if !c.core.Closed() && c.receipt == (urex.Receipt{}) {
 				b.write(c)
 			}
-			if c.core.Drained() && !c.ending {
-				if err := b.stream.End(c.endpoint, urex.Output); err == nil {
-					c.ending = true
+			if c.input.size == 0 || c.core.Err() != nil {
+				if c.core.Drained() && !c.ending {
+					if err := b.stream.End(c.endpoint, urex.Output); err == nil {
+						c.ending = true
+					}
 				}
-			}
-			if c.outputEnd {
-				c.core.Abort(nil)
+				if c.outputEnd {
+					c.core.Abort(nil)
+				}
 			}
 		}
 		if c.core.Closed() || c.revoked || stopping {
-			c.core.Abort(c.core.Err())
+			cause := c.core.Err()
+			c.core.Abort(cause)
 			if c.record != (urex.Record{}) {
 				_ = c.record.Return()
 				c.record = urex.Record{}
@@ -101,7 +114,7 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			if c.receipt == (urex.Receipt{}) {
 				if out, err := c.core.NextOutput(); err == nil {
 					if out.Discard() == zh2.ErrInvalidTransition {
-						_ = out.Advance(0, zh2.ErrClosed)
+						_ = out.Advance(0, cause)
 					}
 				}
 			}
@@ -151,23 +164,33 @@ func (b *Binding) write(c *connection) {
 		_ = out.Discard()
 		return
 	}
+	c.inPolicyCall = true
+	err = b.submitRecord(c, out)
+	c.finishPolicyCall(err)
+	if err != nil && err != iox.ErrWouldBlock {
+		c.core.Abort(err)
+	}
+}
+
+func (b *Binding) submitRecord(c *connection, out zh2.Output) error {
 	if c.record == (urex.Record{}) {
-		c.n = min(len(out.Bytes()), 16384)
-		draft, err := b.stream.Borrow(c.endpoint, c.n)
-		if err != nil {
-			if err != iox.ErrWouldBlock {
-				c.core.Abort(err)
-			}
-			return
+		p := out.Bytes()
+		size := min(len(p), maxRecordBytes)
+		draft, err := b.stream.Borrow(c.endpoint, size)
+		if err == iox.ErrWouldBlock && size > outputBlockBytes {
+			size = outputBlockBytes
+			draft, err = b.stream.Borrow(c.endpoint, size)
 		}
-		p := out.Bytes()[:c.n]
+		if err != nil {
+			return err
+		}
+		p = p[:size]
 		n := copy(draft.Bytes(0), p)
 		copy(draft.Bytes(1), p[n:])
-		c.record, err = draft.Commit(c.n)
+		c.record, err = draft.Commit(size)
 		if err != nil {
 			_ = draft.Abort()
-			c.core.Abort(err)
-			return
+			return err
 		}
 	}
 	receipt, err := b.stream.TrySend(c.endpoint, c.record)
@@ -175,10 +198,10 @@ func (b *Binding) write(c *connection) {
 		if err != iox.ErrWouldBlock {
 			_ = c.record.Return()
 			c.record = urex.Record{}
-			c.core.Abort(err)
 		}
-		return
+		return err
 	}
 	_ = out.Accept()
 	c.output, c.receipt, c.record = out, receipt, urex.Record{}
+	return nil
 }

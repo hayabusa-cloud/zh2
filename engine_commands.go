@@ -226,7 +226,7 @@ func (c *Conn) resetStream(i int, code uint32, notifyPeer bool) {
 		notifyPeer = c.role == ServerRole || s.localOpened
 	}
 	s.reset = true
-	s.pins++
+	c.pinStream(s)
 	s.stream.Reset()
 	s.resetPending, s.resetCode = notifyPeer, code
 	for j := range c.commands {
@@ -243,7 +243,7 @@ func (c *Conn) resetStream(i int, code uint32, notifyPeer bool) {
 	if c.opts.OnReset != nil {
 		c.opts.OnReset(c.ref(i), code)
 	}
-	s.pins--
+	c.unpinStream(s)
 	c.reap(i)
 	c.wake()
 }

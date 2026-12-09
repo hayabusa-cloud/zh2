@@ -174,6 +174,89 @@ func TestCoreQueuedRequestsFollowPeerConcurrency(t *testing.T) {
 	}
 }
 
+func TestCoreFinalResponseWakesParkedRequest(t *testing.T) {
+	status := []zh2.Header{{Name: ":status", Value: "200"}}
+	const endHeaders = zh2.FlagEndHeaders | zh2.FlagEndStream
+	for _, tc := range []struct {
+		name     string
+		final    []byte
+		sendHead bool
+		retain   bool
+	}{
+		{name: "headers", final: fieldsWire(1, endHeaders, status)},
+		{name: "trailers", sendHead: true, final: fieldsWire(1, endHeaders, []zh2.Header{{Name: "x-end", Value: "yes"}})},
+		{name: "data", sendHead: true, final: wire(zh2.FrameData, zh2.FlagEndStream, 1, []byte("x"))},
+		{name: "retained-data", sendHead: true, retain: true, final: wire(zh2.FrameData, zh2.FlagEndStream, 1, []byte("x"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var loan zh2.DataLoan
+			wakes := 0
+			opts := zh2.Options{Streams: 2, Commands: 2, Wake: func() { wakes++ }, OnComplete: returning(t)}
+			if tc.retain {
+				opts.OnData = func(_ zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
+					var err error
+					if loan, err = chunk.Retain(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			c := core(t, zh2.ClientRole, opts)
+			for range 2 {
+				if _, _, err := c.Request(requestFields, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peerLimit(t, c, 1)
+			if ids := requestFrames(outputs(t, c)); len(ids) != 1 || ids[0] != 1 {
+				t.Fatalf("openings at limit one = %v, want [1]", ids)
+			}
+			if tc.sendHead {
+				wakes = 0
+				if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, status)); err != nil {
+					t.Fatal(err)
+				}
+				if wakes != 0 {
+					t.Fatalf("nonterminal response headers woke the writer %d times", wakes)
+				}
+			}
+			if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+				t.Fatalf("output before final response = %v, want would-block", err)
+			}
+			wakes = 0
+			if err := input(t, c, tc.final); err != nil {
+				t.Fatal(err)
+			}
+			if wakes != 1 {
+				t.Errorf("wake count after final response = %d, want 1", wakes)
+			}
+			frames := outputs(t, c)
+			if ids := requestFrames(frames); len(ids) != 1 || ids[0] != 3 {
+				t.Fatalf("openings after final response = %v, want [3]", ids)
+			}
+			if tc.retain {
+				for _, f := range frames {
+					if f.Type == zh2.FrameWindowUpdate {
+						t.Fatal("returned credit while final DATA was on loan")
+					}
+				}
+				if got := string(loan.Bytes()); got != "x" {
+					t.Fatalf("loan after opening stream 3 = %q, want x", got)
+				}
+				if err := loan.Return(); err != nil {
+					t.Fatal(err)
+				}
+				updates := outputs(t, c)
+				if len(updates) != 1 || updates[0].Type != zh2.FrameWindowUpdate || updates[0].StreamID != 0 {
+					t.Fatalf("loan return produced %v, want one connection WINDOW_UPDATE", updates)
+				}
+				if n, err := zh2.ParseWindowUpdate(updates[0]); err != nil || n != 1 {
+					t.Fatalf("returned credit = %d, %v, want one byte", n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestCoreConcurrencyReductionPreservesCommittedHeaders(t *testing.T) {
 	c := core(t, zh2.ClientRole, zh2.Options{HeaderBytes: 65536, HeaderBlockBytes: 131072, OnComplete: returning(t)})
 	peerLimit(t, c, 2)

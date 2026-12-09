@@ -10,12 +10,15 @@ go test -timeout 120s -run '^$' -bench 'Benchmark(CoreExchange|FrameEncodeDirect
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreRequestAdmission(AfterBurst)?$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldTickets$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldLoans$' -benchmem -benchtime=200ms -count=10 .
-go test -timeout 120s -run '^$' -bench '^BenchmarkCoreBlockedOutput$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreBlockedOutput(WithHeldTickets)?$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCoreRetirement$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkHpackFieldReuse$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 .
 ```
 
 The CoreProvisioned and CoreConnect allocation tests measure the first exchange and then the total across 100 reused exchanges on one scheduler processor. A single allocation in either interval fails the check.
+
+CoreRetirement measures a retirement query after the last loan return and a repeated abort plus query while a closed connection still holds a loan. It varies the provisioned command and loan pool sizes. The initial abort is outside the timed loop.
 
 CoreExchange includes startup, repeated requests, literal HPACK fields, copied response DATA, retention/return and connection reuse. FrameEncodeDirect compares the standalone encoder with a direct implementation of the same frame and copy. It establishes no cost equivalence for the connection engine or a distributed application.
 
@@ -27,7 +30,7 @@ CoreHeldTickets measures a complete request and a final response on one persiste
 
 CoreHeldLoans measures receiving one empty DATA frame, attempting to retain it and returning any newly acquired loan. The cases cover an empty pool, one available slot and a full pool. Empty DATA isolates descriptor selection from payload copying and flow-control output. CoreExchange exercises retention with a nonempty payload.
 
-CoreBlockedOutput measures one service attempt on an established connection. Each open stream has a positive DATA command and zero stream credit. The cases use 1, 16, 128 and 512 streams with one command slot each. Output selection visits each command slot at most once, checks readiness only at the head of each stream and preserves admission order across eligible heads. Include CoreExchange when measuring the cost of maintaining those heads during ordinary service.
+CoreBlockedOutput measures one service attempt with 1, 16, 128 or 512 open streams. Each stream has DATA waiting for credit. CoreBlockedOutputWithHeldTickets keeps one blocked stream and varies the number of completed tickets still held by the caller. Output selection visits initialized stream slots, checks the first unfinished command on each active stream and serves the oldest eligible command after pending controls. Include CoreExchange when measuring ordinary request and response traffic.
 
 HpackFieldReuse separates exact static matches, repeated common names, repeated custom names and changing values that exceed table capacity. It reports encoded wire bytes alongside CPU time and allocations after cold setup. Compare both hits and misses: dynamic lookup can avoid retransmitting values, while misses still pay for that search. These convenience-codec measurements do not replace the provisioned core checks.
 

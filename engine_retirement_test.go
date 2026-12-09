@@ -121,6 +121,78 @@ func TestRetirementPreservesCloseObservation(t *testing.T) {
 	}
 }
 
+func TestRetirementDuringStreamCallbacks(t *testing.T) {
+	for _, event := range []string{"headers", "reset"} {
+		t.Run(event, func(t *testing.T) {
+			cause := errors.New("application stopped")
+			calls := 0
+			stop := func(s zh2.StreamRef) {
+				calls++
+				c := s.Connection()
+				c.Abort(cause)
+				if !c.Closed() || c.Retired() {
+					t.Errorf("inside %s: closed=%t retired=%t", event, c.Closed(), c.Retired())
+				}
+			}
+			opts := zh2.Options{}
+			if event == "headers" {
+				opts.OnHeaders = func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stop(s) }
+			} else {
+				opts.OnReset = func(s zh2.StreamRef, _ uint32) { stop(s) }
+			}
+			c := rawServer(t, opts)
+			err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields))
+			if event == "reset" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = input(t, c, wire(zh2.FrameRSTStream, 0, 1, zh2.EncodeRSTStream(zh2.ErrCodeCancel)))
+			}
+			if calls != 1 || err != cause || !c.Retired() {
+				t.Fatalf("after %s: calls=%d err=%v retired=%t", event, calls, err, c.Retired())
+			}
+		})
+	}
+}
+
+func TestRetirementAfterNestedReset(t *testing.T) {
+	for _, target := range []string{"same stream", "sibling stream"} {
+		t.Run(target, func(t *testing.T) {
+			var first zh2.StreamRef
+			var resets int
+			c := rawServer(t, zh2.Options{
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+					if s.ID() == 1 {
+						first = s
+						return
+					}
+					toReset := s
+					if target == "sibling stream" {
+						toReset = first
+					}
+					if err := toReset.Reset(zh2.ErrCodeCancel); err != nil {
+						t.Fatal(err)
+					}
+					if resets != 1 || s.Connection().Retired() {
+						t.Error("the header callback still holds its stream after OnReset returns")
+					}
+				},
+				OnReset: func(s zh2.StreamRef, _ uint32) {
+					resets++
+					s.Connection().Abort(zh2.ErrClosed)
+				},
+			})
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+				t.Fatal(err)
+			}
+			err := input(t, c, fieldsWire(3, zh2.FlagEndHeaders, requestFields))
+			if err != zh2.ErrClosed || resets != 1 || !c.Retired() {
+				t.Fatalf("after both callbacks: resets=%d err=%v retired=%t", resets, err, c.Retired())
+			}
+		})
+	}
+}
+
 func TestCoreSettledAbortDoesNotWake(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
 		name := "abort"
@@ -207,5 +279,101 @@ func TestConnSettingsPreservesZeroStreamLimit(t *testing.T) {
 	}
 	if peer.MaxConcurrentStreams != 0 {
 		t.Fatalf("zero limit was omitted: peer limit=%d", peer.MaxConcurrentStreams)
+	}
+}
+
+func TestRetirementAfterMixedReturns(t *testing.T) {
+	for _, last := range []string{"ticket", "loan"} {
+		t.Run(last, func(t *testing.T) {
+			var stream zh2.StreamRef
+			var loan zh2.DataLoan
+			c := rawServer(t, zh2.Options{Commands: 1, Loans: 1, OnData: func(s zh2.StreamRef, d zh2.DataChunk, _ bool) {
+				var err error
+				stream = s
+				loan, err = d.Retain()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.Retain(); err != zh2.ErrStale {
+					t.Fatalf("second retain returned %v", err)
+				}
+			}})
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+				t.Fatal(err)
+			}
+			if err := input(t, c, wire(zh2.FrameData, 0, 1, []byte("held"))); err != nil {
+				t.Fatal(err)
+			}
+			ticket, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ticket.Return(); err != iox.ErrWouldBlock {
+				t.Fatalf("unfinished ticket return = %v", err)
+			}
+			if _, err := stream.SendData([]byte("full"), false); err != iox.ErrWouldBlock {
+				t.Fatalf("admission at capacity = %v", err)
+			}
+			c.Abort(zh2.ErrClosed)
+			first, second := loan.Return, ticket.Return
+			if last == "loan" {
+				first, second = ticket.Return, loan.Return
+			}
+			if err := first(); err != nil || c.Retired() {
+				t.Fatalf("first return = %v, retired = %t", err, c.Retired())
+			}
+			if err := first(); err != zh2.ErrStale || c.Retired() {
+				t.Fatalf("duplicate return = %v, retired = %t", err, c.Retired())
+			}
+			if err := second(); err != nil || !c.Retired() {
+				t.Fatalf("last return = %v, retired = %t", err, c.Retired())
+			}
+			if err := c.Reuse(zh2.ServerRole); err != nil {
+				t.Fatal(err)
+			}
+			if ticket.Return() != zh2.ErrStale || loan.Return() != zh2.ErrStale || !c.Retired() {
+				t.Fatal("old handles affected the next incarnation")
+			}
+		})
+	}
+}
+
+func TestAbortDuringCompletionSettlesRemainingTickets(t *testing.T) {
+	var c *zh2.Conn
+	var tickets [3]zh2.Ticket
+	callbacks := make(map[zh2.Ticket]int)
+	cause := errors.New("owner stopped")
+	c = core(t, zh2.ClientRole, zh2.Options{Streams: 3, Commands: 3, OnComplete: func(ticket zh2.Ticket) {
+		callbacks[ticket]++
+		if len(callbacks) != 1 || callbacks[ticket] != 1 {
+			return
+		}
+		c.Abort(zh2.ErrClosed)
+		for _, sibling := range tickets {
+			if r, ok := sibling.Observe(); !ok || !r.Done || r.Err != cause {
+				t.Fatalf("nested Abort returned before sibling settled: %+v, live=%t", r, ok)
+			}
+		}
+	}})
+	for i := range tickets {
+		var err error
+		_, tickets[i], err = c.Request(requestFields, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Revoke(cause)
+	c.Abort(nil)
+	c.Abort(nil)
+	if len(callbacks) != len(tickets) || c.Retired() {
+		t.Fatalf("callbacks = %v, retired = %t", len(callbacks), c.Retired())
+	}
+	for i, ticket := range tickets {
+		if callbacks[ticket] != 1 || ticket.Return() != nil {
+			t.Fatalf("unexpected completion or return for ticket %d", i)
+		}
+	}
+	if !c.Retired() {
+		t.Fatal("all tickets returned")
 	}
 }

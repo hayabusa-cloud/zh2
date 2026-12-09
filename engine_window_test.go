@@ -117,6 +117,44 @@ func TestCoreBlockedDataPrecedesReusedTrailerSlot(t *testing.T) {
 	}
 }
 
+func TestCoreResetPrecedesOldestEligibleStreamHead(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{Streams: 3, Commands: 3, OnComplete: returning(t)})
+	if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	var streams [3]zh2.StreamRef
+	for i := range streams {
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams[i] = s
+	}
+	outputs(t, c)
+
+	// The second stream owns the oldest command, then the first stream
+	// becomes eligible. A reset on the last stream takes priority over both.
+	order := [...]int{1, 0, 1}
+	for i, stream := range order {
+		if _, err := streams[stream].SendData([]byte{byte(i)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := streams[2].Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	frames := outputs(t, c)
+	if len(frames) != 4 || frames[0].Type != zh2.FrameRSTStream || frames[0].StreamID != streams[2].ID() {
+		t.Fatalf("reset and queued data = %+v", frames)
+	}
+	for i, stream := range order {
+		f := frames[i+1]
+		if f.Type != zh2.FrameData || f.StreamID != streams[stream].ID() || !bytes.Equal(f.Payload, []byte{byte(i)}) {
+			t.Fatalf("data frame %d = %+v, want stream %d with byte %d", i, f, streams[stream].ID(), i)
+		}
+	}
+}
+
 func TestCoreResetUnlinksOutstandingCommandsBeforeCallback(t *testing.T) {
 	var sibling zh2.StreamRef
 	var reused bool

@@ -8,7 +8,7 @@ ByteStream OnData, OnReceipt and OnEnd belong to the native owner. On a started 
 
 ## Policy and scheduling
 
-A default Policy is provisioned with matching resident and resource capacity. Supply both Policy and its matching Check function to use a custom policy. Transport acquisition, input and sends use urex's Policy; the driver also checks ResumeFrontier. If custom capacity return can unblock this binding, arrange for it to call Wake.
+A default Policy is provisioned with matching resident and resource capacity. Transport acquisition, input and sends use the urex policy. The driver checks ResumeFrontier when it resumes. A write completion can change application policy, so the driver checks again before continuing protocol work after settlement. If you supply Policy and Check, the binding also calls Check before parsing a borrowed input span. A refusal stops that parser quantum before it can deliver headers or DATA. If returning custom capacity can unblock the binding, arrange for it to call Wake.
 
 A peer window update wakes a send waiting for credit. A receipt wakes a pending native write, returning a protocol resource frees capacity, and a driver deadline wakes a draining connection. Queued DATA alone never keeps the driver runnable while its window is zero. Polling applications should use adaptive iox.Backoff on ErrWouldBlock and reset it after progress.
 
@@ -16,16 +16,36 @@ Configure Residents, input capacity and core capacities together. InputBytes bou
 
 ## Output and ownership
 
-The core copies admitted commands and prepares protocol frames. The binding copies each native fragment into a ByteStream draft. If Borrow returns ErrWouldBlock, the core keeps its prepared output. The binding rechecks Ready on its next attempt, so a lower peer stream limit can park a request while control frames proceed.
+The core copies admitted commands and prepares protocol frames. The binding requests up to 16 KiB of the current frame for each ByteStream record. If a two-block draft would block, it tries an 8 KiB prefix. If one block is also unavailable, it keeps the prepared output and waits for a wake. Each accepted prefix belongs to the same HTTP/2 frame and command ticket. The binding rechecks Ready on the next attempt, so a lower peer stream limit can park a request while control frames proceed.
 
 A successful TrySend transfers the sealed record to urex. The binding advances the protocol cursor and returns the receipt once both Done and Released hold. A retryable TrySend refusal keeps the sealed record while the frame remains eligible. Withdrawing an unadmitted frame returns its record. A terminal send rejection returns the record and aborts the core.
 
-Each core maps to an exact native Endpoint. Endpoint(core) and Connection(endpoint) inspect that live mapping; stream and ticket capabilities additionally carry protocol generations. Never infer an incarnation from an FD alone.
+If the resume policy stops an accepted record, the command ticket reports the connection's cause once the host releases the record. Its final counts include bytes confirmed after the stop. An ordinary endpoint abort reports `urex.ErrClosed` on the stopped record.
+
+For a deferred client request, save the `urex.Endpoint` returned by `binding.Endpoint(core)` in `OnReady`. Later, on the same owner, call `binding.Request(endpoint, headers, end)`. A missing or retired attachment returns `zh2.ErrStale` with an empty stream and ticket. A live client with no command capacity returns `iox.ErrWouldBlock`. After admission, keep the returned stream and ticket. The owner can reuse the underlying core address for the next connection.
+
+## Waiting for a response
+
+On one urex connection, two callers can both finish writing their requests before either peer response arrives. Return each completed request ticket in `OnComplete` to restore command capacity. If `Binding.Request` refuses admission with `iox.ErrWouldBlock`, retry the same suspended send. Once admitted, keep its `StreamRef` to match the response.
+
+The [runnable HEAD example](../urex/response_session_test.go) uses a server that ends each response with its final HEADERS. During `OnHeaders`, the client copies the numeric status into application-owned state indexed by the full `StreamRef`. A `103 Early Hints` leaves the receive pending. A final reply to the other stream settles only that stream's wait. When the caller runs again, read its saved status before checking whether its HTTP/2 stream is still live. The callback's header fields expire on return.
+
+Size the application's result storage for admitted calls whose replies have yet to be consumed. A single HTTP/2 stream slot can serve several requests successively while all their callers remain suspended.
+
+Each `sess` role sends, receives one status, and closes locally. `tempo.Both` keeps the two observations on the same owner. A `cove` guard checks permission at the receive, and `takt.AdvanceSuspension` advances the corresponding `kont` suspension. The other caller can keep using the connection. Applications that receive bodies or trailers choose when their own result is complete.
+
+Run the example on Linux with the standard Go toolchain.
+
+```sh
+go test -run '^TestNativeResponseSessions$' ./urex
+```
 
 ## Shutdown
 
-Use Conn.Drain with an explicit deadline before Runtime.Shutdown when graceful protocol completion is required. Peer-initiated drain without a deadline receives the configured DrainTimeout. The binding ends ByteStream output only when the core drains. The stopping Driver performs cleanup without initiating new wire output.
+Use Conn.Drain with an explicit deadline before Runtime.Shutdown when graceful protocol completion is required. Peer-initiated drain without a deadline receives the configured DrainTimeout. The binding requests output shutdown after it processes queued input and the core drains. If both transport directions end before the next driver turn, the final end hook processes the remaining buffered bytes before reporting EOF. Each parser quantum gets its usual resume check. A complete exchange closes cleanly. An unfinished frame at EOF reports ErrProtocolError. The stopping Driver performs cleanup without initiating new wire output.
 
-Mandatory parent finalization immediately revokes the core, emits no application callback and preserves output receipts and retained DATA. If finalization happens inside a resume check, a newly revoked core already reports Closed. Conn.Err reports ErrClosed until the check returns its specific cause. Normal owner service then delivers that cause to OnClose and completes retirement. An earlier terminal result takes precedence. A closed parent waiting only for retained tickets or loans parks until a return wakes it. Outstanding tickets or loans can cause Runtime.Shutdown to return ErrDrainTimeout. Return them and retry shutdown on the same Runtime.
+Mandatory parent finalization immediately revokes the core and preserves output receipts and retained DATA. A resume check, output reservation or send can trigger finalization before returning its error. During that call, a newly revoked core reports Closed and Conn.Err reports ErrClosed. Once the call returns, Conn.Err and OnClose report its cause. A DATA command stopped by that refusal reports the same cause and keeps the exact byte counts from earlier receipts. An earlier terminal result takes precedence.
+
+The driver delivers the close callback during normal owner service. A closed parent waiting only for retained tickets or loans parks until a return wakes it. Outstanding tickets or loans can cause Runtime.Shutdown to return ErrDrainTimeout. Return them and retry shutdown on the same Runtime.
 
 This binding directly implements cleartext prior knowledge. TCP acquisition belongs to urex; TLS and ALPN require a qualified external byte binding. HTTP/2 stream reset or END_STREAM never half-closes the shared TCP connection.

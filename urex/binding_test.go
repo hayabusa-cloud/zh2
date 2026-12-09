@@ -175,39 +175,55 @@ func TestNativeClientFilteredConnectAndGracefulDrain(t *testing.T) {
 	}
 	defer server.Close()
 	go server.Serve(ln)
-	var c *zh2.Conn
-	var ended bool
-	closed := 0
-	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Core: zh2.Options{OnComplete: returnTicket(t), OnReady: func(core *zh2.Conn) {
-		c = core
-		_, _, err := core.Request([]zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: ln.Addr().String()}, {Name: ":path", Value: "/"}}, true)
-		if err != nil {
-			t.Error(err)
+	var ready, previousCore *zh2.Conn
+	var previous urex.Endpoint
+	ended, closed := 0, 0
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Core: zh2.Options{Commands: 1, OnComplete: returnTicket(t), OnReady: func(c *zh2.Conn) {
+		ready = c
+	}, OnHeaders: func(_ zh2.StreamRef, _ []zh2.Header, end bool) {
+		if end {
+			ended++
 		}
-	}, OnHeaders: func(_ zh2.StreamRef, _ []zh2.Header, end bool) { ended = end }, OnClose: func(_ *zh2.Conn, err error) {
+	}, OnClose: func(_ *zh2.Conn, err error) {
 		if err != nil {
 			t.Error(err)
 		}
 		closed++
 	}}}, suppress)
-	if _, err = rt.Connect("tcp4", ln.Addr().String()); err != nil {
-		t.Fatal(err)
-	}
-	poll(t, rt, func() bool { return ended })
-	e, ok := b.Endpoint(c)
-	if !ok {
-		t.Fatal("missing client admission")
-	}
-	deadline := time.Now().Add(time.Second)
-	if err = c.Drain(deadline); err != nil {
-		t.Fatal(err)
-	}
-	poll(t, rt, func() bool { return closed == 1 })
-	if _, ok = b.Connection(e); ok {
-		t.Fatal("drained admission remained live")
-	}
-	if c.Deadline() != deadline {
-		t.Fatal("drain deadline changed")
+	request := []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: ln.Addr().String()}, {Name: ":path", Value: "/"}}
+	for i := range 2 {
+		ready = nil
+		poll(t, rt, func() bool {
+			_, err := rt.Connect("tcp4", ln.Addr().String())
+			if err != nil && err != iox.ErrWouldBlock {
+				t.Fatal(err)
+			}
+			return err == nil
+		})
+		poll(t, rt, func() bool { return ready != nil })
+		e, ok := b.Endpoint(ready)
+		if !ok || i == 1 && (ready != previousCore || e == previous) {
+			t.Fatal("expected the one core to serve two distinct native admissions")
+		}
+		if s, ticket, err := b.Request(previous, request, true); err != zh2.ErrStale || s != (zh2.StreamRef{}) || ticket != (zh2.Ticket{}) {
+			t.Fatalf("request on old or zero endpoint: %v, %v, %v", s, ticket, err)
+		}
+		if s, _, err := b.Request(e, request, true); err != nil || s.ID() != 1 {
+			t.Fatalf("first live request: stream=%d err=%v", s.ID(), err)
+		}
+		if s, ticket, err := b.Request(e, request, true); err != iox.ErrWouldBlock || s != (zh2.StreamRef{}) || ticket != (zh2.Ticket{}) {
+			t.Fatalf("request with occupied command slot: %v, %v, %v", s, ticket, err)
+		}
+		poll(t, rt, func() bool { return ended == i+1 })
+		deadline := time.Now().Add(time.Second)
+		if err := ready.Drain(deadline); err != nil {
+			t.Fatal(err)
+		}
+		poll(t, rt, func() bool { return closed == i+1 })
+		if _, ok := b.Connection(e); ok || ready.Deadline() != deadline {
+			t.Fatal("drained admission or deadline changed")
+		}
+		previousCore, previous = ready, e
 	}
 	if err = rt.Shutdown(); err != nil {
 		t.Fatal(err)

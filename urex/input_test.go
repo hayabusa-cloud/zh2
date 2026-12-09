@@ -10,12 +10,134 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
+	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
 	h2urex "code.hybscloud.com/zh2/urex"
 )
+
+func peerRequests(t *testing.T, peer net.Conn, first, last uint32) {
+	t.Helper()
+	fields := []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}}
+	encoder := zh2.NewHpackEncoder(4096)
+	var wire []byte
+	for id := first; id <= last; id += 2 {
+		block := encoder.Encode(nil, fields)
+		off := len(wire)
+		wire = append(wire, make([]byte, zh2.FrameSize(len(block)))...)
+		zh2.EncodeFrame(wire[off:], zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, id, block)
+	}
+	if n, err := peer.Write(wire); err != nil || n != len(wire) {
+		t.Fatalf("peer wrote %d/%d: %v", n, len(wire), err)
+	}
+}
+
+func TestNativeInputResumeCheck(t *testing.T) {
+	for _, path := range []string{"borrowed", "buffered"} {
+		t.Run(path, func(t *testing.T) {
+			refusal := errors.New("request delivery declined")
+			allow := true
+			policy := oneOutputRecord(t)
+			var requests []uint32
+			var closes []error
+			rt, _ := nativeWith(t, h2urex.Options{
+				Residents: 1, Quantum: 1, Policy: policy,
+				Check: func(e urex.Endpoint, f urex.Frontier) error {
+					if !allow && f == urex.ResumeFrontier {
+						return refusal
+					}
+					return policy.Check(e, f)
+				},
+				Core: zh2.Options{
+					OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+						requests = append(requests, s.ID())
+						if path == "buffered" {
+							allow = false
+						}
+					},
+					OnClose: func(_ *zh2.Conn, err error) { closes = append(closes, err) },
+				},
+			}, nil)
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			if _, err := peer.Write(zh2.ClientPreface); err != nil {
+				t.Fatal(err)
+			}
+			peerInput(t, peer, zh2.FrameSettings, 0, 0, nil)
+			for range 2 {
+				if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings {
+					t.Fatalf("handshake frame %d", f.Type)
+				}
+			}
+			peerInput(t, peer, zh2.FrameSettings, zh2.FlagACK, 0, nil)
+			if path == "buffered" {
+				peerRequests(t, peer, 1, 3)
+			} else {
+				peerRequests(t, peer, 1, 1)
+				poll(t, rt, func() bool { return len(requests) > 0 })
+				allow = false
+				peerRequests(t, peer, 3, 3)
+			}
+			poll(t, rt, func() bool { return len(closes) > 0 })
+			if !slices.Equal(requests, []uint32{1}) || len(closes) != 1 || closes[0] != refusal {
+				t.Fatalf("requests %v, close %v; want stream 1 and the resume refusal", requests, closes)
+			}
+		})
+	}
+}
+
+func TestNativeInputAfterWriteCallback(t *testing.T) {
+	refusal := errors.New("write completion closed request admission")
+	policy := oneOutputRecord(t)
+	var received, atCompletion int
+	var closed bool
+	var cause error
+	rt, _ := nativeWith(t, h2urex.Options{
+		Residents: 1, Quantum: 1, Policy: policy,
+		Check: func(e urex.Endpoint, f urex.Frontier) error {
+			if atCompletion > 0 && f == urex.ResumeFrontier {
+				return refusal
+			}
+			return policy.Check(e, f)
+		},
+		Core: zh2.Options{
+			OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+				received++
+				if s.ID() == 3 {
+					if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			OnComplete: func(ticket zh2.Ticket) {
+				if err := ticket.Return(); err != nil {
+					t.Fatal(err)
+				}
+				atCompletion = received
+			},
+			OnClose: func(_ *zh2.Conn, err error) { closed, cause = true, err },
+		},
+	}, nil)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return received == 1 })
+	const count = 32
+	peerRequests(t, peer, 3, 2*count-1)
+	poll(t, rt, func() bool { return closed })
+	if atCompletion < 2 || atCompletion >= count || received != atCompletion || cause != refusal {
+		t.Fatalf("requests at completion %d, at close %d, cause %v", atCompletion, received, cause)
+	}
+}
 
 func TestNativeQueuedDataBeforeEOF(t *testing.T) {
 	const frameBytes, frames = 64, 640

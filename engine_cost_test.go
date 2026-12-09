@@ -352,6 +352,44 @@ func BenchmarkCoreHeldTickets(b *testing.B) {
 	}
 }
 
+// BenchmarkCoreBlockedOutputWithHeldTickets measures a blocked service attempt
+// on one stream. Completed tickets continue to occupy their command slots.
+func BenchmarkCoreBlockedOutputWithHeldTickets(b *testing.B) {
+	for _, held := range []int{0, 63, 511} {
+		b.Run(strconv.Itoa(held), func(b *testing.B) {
+			c := core(b, zh2.ClientRole, zh2.Options{Streams: 1, Commands: held + 1, CommandBytes: 256,
+				HeaderFields: 8, HeaderBytes: 256, HeaderBlockBytes: 256, Loans: 1})
+			settings := zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsInitialWindowSize, Value: 0}})
+			if err := input(b, c, wire(zh2.FrameSettings, 0, 0, settings)); err != nil {
+				b.Fatal(err)
+			}
+			s, opening, err := c.Request(requestFields, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			outputs(b, c)
+			if err := opening.Return(); err != nil {
+				b.Fatal(err)
+			}
+			for range held {
+				if _, err := s.SendData(nil, false); err != nil {
+					b.Fatal(err)
+				}
+				outputs(b, c)
+			}
+			if _, err := s.SendData([]byte{'x'}, false); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+					b.Fatalf("blocked output returned %v", err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkCoreHeldLoans delivers empty DATA while a fixed number of loans
 // are held. A successful retention is returned before the next frame.
 func BenchmarkCoreHeldLoans(b *testing.B) {
@@ -469,5 +507,56 @@ func BenchmarkFrameEncodeDirect(b *testing.B) {
 			}
 			runtime.KeepAlive(dst)
 		})
+	}
+}
+
+func BenchmarkCoreRetirement(b *testing.B) {
+	for _, n := range []int{1, 32, 256} {
+		for _, state := range []string{"settled", "held-loan"} {
+			b.Run(state+"/"+strconv.Itoa(n), func(b *testing.B) {
+				var loan zh2.DataLoan
+				c := rawServer(b, zh2.Options{
+					Streams: 1, Commands: n, Loans: n, CommandBytes: 256, HeaderBytes: 256,
+					HeaderFields: 8, HeaderBlockBytes: 256,
+					OnData: func(_ zh2.StreamRef, d zh2.DataChunk, _ bool) {
+						var err error
+						loan, err = d.Retain()
+						if err != nil {
+							b.Fatal(err)
+						}
+					},
+				})
+				if err := input(b, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+					b.Fatal(err)
+				}
+				if err := input(b, c, wire(zh2.FrameData, 0, 1, []byte("held"))); err != nil {
+					b.Fatal(err)
+				}
+				c.Abort(zh2.ErrClosed)
+				b.ReportAllocs()
+				if state == "settled" {
+					if err := loan.Return(); err != nil {
+						b.Fatal(err)
+					}
+					for b.Loop() {
+						if !c.Retired() {
+							b.Fatal("retired connection still held")
+						}
+					}
+					return
+				}
+				b.Cleanup(func() {
+					if err := loan.Return(); err != nil {
+						b.Fatal(err)
+					}
+				})
+				for b.Loop() {
+					c.Abort(nil)
+					if c.Retired() {
+						b.Fatal("held loan retired")
+					}
+				}
+			})
+		}
 	}
 }

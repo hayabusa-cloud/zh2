@@ -1,0 +1,125 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex_test
+
+import (
+	"bytes"
+	"net"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/urex"
+	"code.hybscloud.com/zh2"
+	h2urex "code.hybscloud.com/zh2/urex"
+)
+
+func TestEndWithBufferedData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail []byte
+		want error
+	}{
+		{"complete", nil, nil},
+		{"partial", []byte{0, 0, 8}, zh2.ErrProtocolError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream zh2.StreamRef
+			var loan zh2.DataLoan
+			var delivered []byte
+			var cause error
+			var resets, closes int
+			var resumes, previous int
+			p := oneOutputRecord(t)
+			check := func(e urex.Endpoint, f urex.Frontier) error {
+				resumes++
+				return p.Check(e, f)
+			}
+			rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Policy: p, Check: check, Core: zh2.Options{
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+				OnData: func(_ zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
+					if len(delivered) != 0 && previous == resumes {
+						t.Errorf("two DATA deliveries shared resume check %d with a quantum of one", resumes)
+					}
+					previous = resumes
+					delivered = append(delivered, chunk.Bytes()...)
+					if len(delivered) == 1 {
+						var err error
+						loan, err = chunk.Retain()
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				},
+				OnReset: func(_ zh2.StreamRef, code uint32) {
+					if code != zh2.ErrCodeCancel {
+						t.Errorf("reset code %d", code)
+					}
+					resets++
+				},
+				OnClose: func(_ *zh2.Conn, err error) { closes++; cause = err },
+			}}, nil)
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			if _, err := peer.Write(zh2.ClientPreface); err != nil {
+				t.Fatal(err)
+			}
+			peerInput(t, peer, zh2.FrameSettings, 0, 0, nil)
+			for range 2 {
+				if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings {
+					t.Fatalf("handshake frame %d", f.Type)
+				}
+			}
+			var batch []byte
+			frame := func(typ, flags uint8, id uint32, p []byte) {
+				off := len(batch)
+				batch = append(batch, make([]byte, zh2.FrameSize(len(p)))...)
+				zh2.EncodeFrame(batch[off:], typ, flags, id, p)
+			}
+			fields := []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}}
+			frame(zh2.FrameSettings, zh2.FlagACK, 0, nil)
+			frame(zh2.FrameHeaders, zh2.FlagEndHeaders, 1, zh2.NewHpackEncoder(4096).Encode(nil, fields))
+			want := []byte("abcdefghijklmnopqrstuvwxyz")
+			for i := range want {
+				frame(zh2.FrameData, 0, 1, want[i:i+1])
+			}
+			frame(zh2.FrameRSTStream, 0, 1, zh2.EncodeRSTStream(zh2.ErrCodeCancel))
+			batch = append(batch, tc.tail...)
+			if n, err := peer.Write(batch); err != nil || n != len(batch) {
+				t.Fatalf("wrote %d/%d: %v", n, len(batch), err)
+			}
+			if err := peer.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return stream.Valid() })
+			core := stream.Connection()
+			e, ok := binding.Endpoint(core)
+			if !ok || len(delivered) == len(want) {
+				t.Fatalf("endpoint live=%t bytes delivered=%d", ok, len(delivered))
+			}
+			opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := opts.Stream.End(e, urex.Output); err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return closes > 0 })
+			if closes != 1 || cause != tc.want || resets != 1 || !bytes.Equal(delivered, want) || !bytes.Equal(loan.Bytes(), want[:1]) || core.Retired() {
+				t.Errorf("close=%v calls=%d resets=%d delivered=%q held=%q retired=%t", cause, closes, resets, delivered, loan.Bytes(), core.Retired())
+			}
+			if err := loan.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if !core.Retired() {
+				t.Fatal("final loan return did not permit retirement")
+			}
+		})
+	}
+}

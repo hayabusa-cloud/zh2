@@ -41,7 +41,7 @@ type Options struct {
 	Streams, Commands, CommandBytes             int
 	HeaderFields, HeaderBytes, HeaderBlockBytes int
 	MaxFrameSize, InitialWindow, Loans          int
-	EnableConnect                               bool
+	EnableConnect                               bool // advertise and accept Extended CONNECT in the server role
 	Check                                       func(Event) error
 	OnReady                                     func(*Conn)
 	OnHeaders                                   func(StreamRef, []Header, bool)
@@ -100,6 +100,8 @@ type Conn struct {
 	phase                          ConnPhase
 	generation, serial             uint64
 	started, ready, closePending   bool
+	abortSettled                   bool
+	holds                          uint32 // stream pins, occupied command slots and retained DATA loans
 	err                            error
 	deadline                       time.Time
 	streams                        []streamSlot // initialized prefix, with capacity for every provisioned slot
@@ -247,23 +249,11 @@ func (c *Conn) Closed() bool { return c.phase == ConnClosed }
 // Draining reports local or peer-initiated protocol drain.
 func (c *Conn) Draining() bool { return c.phase == ConnDraining }
 
-// Retired reports closure with any registered close notification delivered
-// and every output, ticket and retained DATA returned.
+// Retired reports whether the connection has closed, delivered any registered
+// close notification, and released all stream callback borrows, output, tickets
+// and DATA loans.
 func (c *Conn) Retired() bool {
-	if !c.Closed() || c.closePending || c.out.live || c.awaitingCloseCause() {
-		return false
-	}
-	for i := range c.commands {
-		if c.commands[i].used {
-			return false
-		}
-	}
-	for i := range c.loans {
-		if c.loans[i].used {
-			return false
-		}
-	}
-	return true
+	return c.Closed() && !c.closePending && !c.out.live && c.holds == 0 && !c.awaitingCloseCause()
 }
 
 // Reuse resets a retired core without allocating. Old capabilities remain stale.
@@ -296,13 +286,14 @@ func (c *Conn) wake() {
 }
 
 // Drain rejects new application streams and sends GOAWAY while allowing
-// accepted work to finish. Repeated calls retain the original deadline.
+// accepted work to finish. It wakes the binding on entry to drain or when a
+// later call supplies the first nonzero deadline.
 func (c *Conn) Drain(deadline time.Time) error {
 	if !c.started || c.Closed() {
 		return ErrClosed
 	}
 	if c.phase == ConnDraining {
-		if c.deadline.IsZero() {
+		if c.deadline.IsZero() && !deadline.IsZero() {
 			c.deadline = deadline
 			c.wake()
 		}
@@ -313,7 +304,7 @@ func (c *Conn) Drain(deadline time.Time) error {
 	return nil
 }
 
-// Deadline returns the original drain deadline for owner scheduling.
+// Deadline returns the first nonzero drain deadline, or the zero time if unset.
 func (c *Conn) Deadline() time.Time { return c.deadline }
 
 // Tick applies an explicit local clock observation. It never waits.
@@ -345,7 +336,7 @@ func (c *Conn) hasStreamWork() bool {
 // settled by its binding before Reuse; retained DATA and tickets stay returnable.
 // Repeated calls do not wake the owner unless more work is settled.
 func (c *Conn) Abort(err error) {
-	if !c.started || c.awaitingCloseCause() {
+	if !c.started || c.abortSettled || c.awaitingCloseCause() {
 		return
 	}
 	changed := !c.Closed()
@@ -363,6 +354,9 @@ func (c *Conn) Abort(err error) {
 			changed = true
 		}
 	}
+	// OnComplete may call Abort while sibling commands still need delivery.
+	// Once the sweep returns, only binding feedback can settle the exposed output.
+	c.abortSettled = true
 	if changed {
 		c.wake()
 	}
