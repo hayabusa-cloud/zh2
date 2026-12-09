@@ -1,0 +1,163 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex_test
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/urex"
+	"code.hybscloud.com/zh2"
+	h2urex "code.hybscloud.com/zh2/urex"
+)
+
+func TestNativeOutputEndSettlesCommands(t *testing.T) {
+	policy := oneOutputRecord(t)
+	var stream zh2.StreamRef
+	var resets int
+	completed := make(map[zh2.Ticket]zh2.Result)
+	rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Policy: policy, Check: policy.Check, Core: zh2.Options{
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+		OnReset:   func(zh2.StreamRef, uint32) { resets++ },
+		OnComplete: func(ticket zh2.Ticket) {
+			result, ok := ticket.Observe()
+			if !ok || !result.Done {
+				t.Errorf("invalid completion: %+v %t", result, ok)
+			}
+			if _, duplicate := completed[ticket]; duplicate {
+				t.Error("duplicate completion")
+			}
+			completed[ticket] = result
+			if err := ticket.Return(); err != nil {
+				t.Error(err)
+			}
+		},
+	}}, nil)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return stream.Valid() })
+	core := stream.Connection()
+	endpoint, ok := binding.Endpoint(core)
+	if !ok {
+		t.Fatal("missing endpoint")
+	}
+	opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdOutputRecord(t, rt, binding, policy, core)
+	pressure := policy.Stats().Pressure
+	info, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "103"}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return policy.Stats().Pressure > pressure })
+	if err := opts.Stream.End(endpoint, urex.Output); err != nil {
+		t.Fatal(err)
+	}
+	wire := pollPeer(t, rt, func() (int64, error) { return io.Copy(io.Discard, peer) })
+	if wire != 0 || core.Closed() {
+		t.Fatalf("after local FIN: wire=%d closed=%t err=%v", wire, core.Closed(), core.Err())
+	}
+	if r, ok := completed[info]; !ok || !r.Done || r.Err != zh2.ErrClosed || r.WireWritten != 0 {
+		t.Errorf("prepared response after local FIN: present=%t result=%+v", ok, r)
+	}
+	if ticket, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != zh2.ErrClosed || ticket != (zh2.Ticket{}) {
+		t.Errorf("new response after local FIN: returned ticket=%t err=%v", ticket != (zh2.Ticket{}), err)
+	}
+	release()
+	peerInput(t, peer, zh2.FrameRSTStream, 0, 1, zh2.EncodeRSTStream(zh2.ErrCodeCancel))
+	poll(t, rt, func() bool { return resets != 0 || core.Closed() })
+	if resets != 1 || core.Closed() {
+		t.Errorf("peer reset after local FIN: events=%d closed=%t err=%v", resets, core.Closed(), core.Err())
+	}
+}
+
+func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		want error
+	}{
+		{"whole frame", 100, nil},
+		{"one block of frame", 16384, zh2.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := outputPolicy(t, 1)
+			var stream zh2.StreamRef
+			rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Policy: policy, Check: policy.Check,
+				Core: zh2.Options{OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s }},
+			}, nil)
+			peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			peerGET(t, rt, peer)
+			poll(t, rt, func() bool { return stream.Valid() })
+			head, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f := peerOutput(t, rt, peer); f.Type != zh2.FrameHeaders {
+				t.Fatalf("response frame %d", f.Type)
+			}
+			poll(t, rt, func() bool { return policy.Stats().Used.Records == 0 })
+			if err := head.Return(); err != nil {
+				t.Fatal(err)
+			}
+			core := stream.Connection()
+			ep, ok := binding.Endpoint(core)
+			if !ok {
+				t.Fatal("missing native endpoint")
+			}
+			opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.Repeat([]byte("a"), tc.size)
+			body, err := stream.SendData(data, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			poll(t, rt, func() bool { return policy.Stats().Used.Records == 1 })
+			if r, ok := body.Observe(); !ok || r.Done {
+				t.Fatalf("expected an outstanding receipt: %+v", r)
+			}
+			if err := opts.Stream.End(ep, urex.Output); err != nil {
+				t.Fatal(err)
+			}
+			received := pollPeer(t, rt, func() ([]byte, error) { return io.ReadAll(peer) })
+			frame := make([]byte, zh2.FrameSize(len(data)))
+			zh2.EncodeFrame(frame, zh2.FrameData, 0, stream.ID(), data)
+			count := min(len(frame), 8192)
+			if !bytes.Equal(received, frame[:count]) {
+				t.Fatalf("peer received %d bytes, want frame prefix of %d", len(received), count)
+			}
+			want := zh2.Result{Done: true, Released: true, Written: count - 9, WireWritten: count, Err: tc.want}
+			if r, ok := body.Observe(); !ok || r != want || core.Closed() || policy.Stats().Used.Records != 0 {
+				t.Fatalf("receipt=%+v want=%+v closed=%t outstanding records=%d", r, want, core.Closed(), policy.Stats().Used.Records)
+			}
+			if err := body.Return(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

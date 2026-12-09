@@ -4,7 +4,74 @@
 
 package zh2
 
-import "code.hybscloud.com/iox"
+import (
+	"math/bits"
+
+	"code.hybscloud.com/iox"
+)
+
+// Each bit marks an available slot or a nonempty child word. The default
+// pool fits in root. Larger pools need one or two levels below it.
+type commandSlots struct {
+	root   uint64
+	levels *[2][]uint64 // leaf words first
+}
+
+func newCommandSlots(count int) commandSlots {
+	var p commandSlots
+	if count > 64 {
+		p.levels = new([2][]uint64)
+		for h := range p.levels {
+			n := (count + 63) / 64
+			words := make([]uint64, n)
+			for i := range words {
+				words[i] = ^uint64(0) >> (64 - min(64, count-64*i))
+			}
+			p.levels[h] = words
+			count = n
+			if count <= 64 {
+				break
+			}
+		}
+	}
+	p.root = ^uint64(0) >> (64 - count)
+	return p
+}
+
+func (p *commandSlots) first() int {
+	if p.root == 0 {
+		return -1
+	}
+	i := bits.TrailingZeros64(p.root)
+	if levels := p.levels; levels != nil {
+		if groups := levels[1]; len(groups) != 0 {
+			i = 64*i + bits.TrailingZeros64(groups[i])
+		}
+		i = 64*i + bits.TrailingZeros64(levels[0][i])
+	}
+	return i
+}
+
+// Toggle once on reservation and once on a return that can serve a new
+// generation. A parent bit changes only when the child crosses empty.
+func (p *commandSlots) toggle(i int) {
+	if levels := p.levels; levels != nil {
+		for _, words := range levels {
+			if len(words) == 0 {
+				break
+			}
+			group := i / 64
+			before := words[group]
+			after := before ^ (uint64(1) << (i % 64))
+			words[group] = after
+			if before != 0 && after != 0 {
+				return
+			}
+			i = group
+		}
+	}
+	p.root ^= uint64(1) << i
+}
 
 type command struct {
 	generation                uint64
@@ -67,7 +134,11 @@ func (t Ticket) Return() error {
 		return iox.ErrWouldBlock
 	}
 	clear(x.headers)
+	x.err = nil
 	x.used = false
+	if x.generation != ^uint64(0) {
+		t.conn.freeCommands.toggle(t.slot)
+	}
 	t.conn.holds--
 	x.data, x.headers = x.data[:0], x.headers[:0]
 	t.conn.wake()
@@ -82,16 +153,12 @@ func (c *Conn) availableCommand() int {
 	if c.serial == ^uint64(0) {
 		return -1
 	}
-	for i := range c.commands {
-		if !c.commands[i].used && c.commands[i].generation != ^uint64(0) {
-			return i
-		}
-	}
-	return -1
+	return c.freeCommands.first()
 }
 
 func (c *Conn) reserveCommand(slot, stream int, kind uint8, end bool) *command {
 	x := &c.commands[slot]
+	c.freeCommands.toggle(slot)
 	data, headers, gen := x.data[:0], x.headers[:0], x.generation+1
 	s := &c.streams[stream]
 	c.serial++

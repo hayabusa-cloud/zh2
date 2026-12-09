@@ -16,7 +16,7 @@ func (c *Conn) Request(headers []Header, end bool) (StreamRef, Ticket, error) {
 	if c.role != ClientRole {
 		return StreamRef{}, Ticket{}, ErrRole
 	}
-	if !c.started || c.Closed() {
+	if !c.started || c.Closed() || c.outputEnded {
 		return StreamRef{}, Ticket{}, ErrClosed
 	}
 	if c.phase == ConnDraining || c.nextLocal > c.lastGoAway || c.nextLocal > 0x7fffffff {
@@ -98,6 +98,9 @@ func (r StreamRef) SendHeaders(headers []Header, end bool) (Ticket, error) {
 		return Ticket{}, ErrStale
 	}
 	c := r.conn
+	if c.outputEnded {
+		return Ticket{}, ErrClosed
+	}
 	if !s.stream.canSendData() {
 		return Ticket{}, ErrStreamClosed
 	}
@@ -173,6 +176,9 @@ func (r StreamRef) SendData(data []byte, end bool) (Ticket, error) {
 		return Ticket{}, ErrStale
 	}
 	c := r.conn
+	if c.outputEnded {
+		return Ticket{}, ErrClosed
+	}
 	if !s.localHeaders || !s.stream.canSendData() {
 		return Ticket{}, ErrInvalidTransition
 	}
@@ -205,13 +211,14 @@ func (r StreamRef) SendData(data []byte, end bool) (Ticket, error) {
 // A client opening still awaiting transport admission is withdrawn without
 // sending HEADERS or RST_STREAM. While the connection remains live, an
 // admitted field block finishes before RST_STREAM.
-// A prepared Output remains borrowed until its owner releases it.
+// After [Conn.OutputEnd], Reset revokes the stream locally. A prepared Output
+// remains borrowed until its owner releases it.
 func (r StreamRef) Reset(code uint32) error {
 	s := r.lookup()
 	if s == nil || r.conn.Closed() {
 		return ErrStale
 	}
-	r.conn.resetStream(r.slot, code, true)
+	r.conn.resetStream(r.slot, code, !r.conn.outputEnded)
 	return nil
 }
 

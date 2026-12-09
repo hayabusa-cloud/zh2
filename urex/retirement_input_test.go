@@ -19,12 +19,15 @@ import (
 
 func TestEndWithBufferedData(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		tail []byte
-		want error
+		name        string
+		tail        []byte
+		want        error
+		outputFirst bool
 	}{
-		{"complete", nil, nil},
-		{"partial", []byte{0, 0, 8}, zh2.ErrProtocolError},
+		{"complete", nil, nil, false},
+		{"partial", []byte{0, 0, 8}, zh2.ErrProtocolError, false},
+		{"output-first/complete", nil, nil, true},
+		{"output-first/partial", []byte{0, 0, 8}, zh2.ErrProtocolError, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stream zh2.StreamRef
@@ -89,13 +92,23 @@ func TestEndWithBufferedData(t *testing.T) {
 			for i := range want {
 				frame(zh2.FrameData, 0, 1, want[i:i+1])
 			}
+			endOfData := len(batch)
 			frame(zh2.FrameRSTStream, 0, 1, zh2.EncodeRSTStream(zh2.ErrCodeCancel))
 			batch = append(batch, tc.tail...)
-			if n, err := peer.Write(batch); err != nil || n != len(batch) {
-				t.Fatalf("wrote %d/%d: %v", n, len(batch), err)
+			write := func(p []byte) {
+				t.Helper()
+				if n, err := peer.Write(p); err != nil || n != len(p) {
+					t.Fatalf("wrote %d/%d: %v", n, len(p), err)
+				}
 			}
-			if err := peer.(*net.TCPConn).CloseWrite(); err != nil {
-				t.Fatal(err)
+			endInput := peer.(*net.TCPConn).CloseWrite
+			if tc.outputFirst {
+				write(batch[:endOfData])
+			} else {
+				write(batch)
+				if err := endInput(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			poll(t, rt, func() bool { return stream.Valid() })
 			core := stream.Connection()
@@ -109,6 +122,18 @@ func TestEndWithBufferedData(t *testing.T) {
 			}
 			if err := opts.Stream.End(e, urex.Output); err != nil {
 				t.Fatal(err)
+			}
+			if tc.outputFirst {
+				// The reset and EOF arrive after the binding has consumed its backlog.
+				poll(t, rt, func() bool { return len(delivered) == len(want) || closes != 0 })
+				if closes != 0 {
+					t.Errorf("closed before peer EOF: cause=%v, delivered=%q", cause, delivered)
+				} else {
+					write(batch[endOfData:])
+				}
+				if err := endInput(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			poll(t, rt, func() bool { return closes > 0 })
 			if closes != 1 || cause != tc.want || resets != 1 || !bytes.Equal(delivered, want) || !bytes.Equal(loan.Bytes(), want[:1]) || core.Retired() {

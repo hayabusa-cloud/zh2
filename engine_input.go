@@ -110,6 +110,10 @@ func (c *Conn) fail(err error, code uint32) error {
 	if c.err != nil {
 		return c.err
 	}
+	if c.outputEnded {
+		c.Abort(err)
+		return err
+	}
 	c.err, c.phase, c.goaway, c.goawayCode = err, ConnDraining, true, code
 	// Once the first HEADERS is accepted, finish its field block before GOAWAY.
 	// Other unadmitted command frames stay borrowed until Discard.
@@ -198,7 +202,7 @@ func (c *Conn) receiveFrame(f Frame) error {
 		}
 		c.lastGoAway = last
 		if c.phase != ConnDraining {
-			c.phase, c.goaway = ConnDraining, true
+			c.phase, c.goaway = ConnDraining, !c.outputEnded
 		}
 		if c.role == ClientRole {
 			if err := c.refuseRequests(last); err != nil {
@@ -301,6 +305,9 @@ func (c *Conn) idle(id uint32) bool {
 }
 
 func (c *Conn) streamError(id, code uint32) error {
+	if c.outputEnded {
+		return c.missingOutput()
+	}
 	i := c.find(id)
 	if i >= 0 {
 		c.resetStream(i, code, true)

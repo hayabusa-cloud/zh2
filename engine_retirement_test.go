@@ -8,7 +8,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"runtime"
 	"testing"
+	"weak"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zh2"
@@ -81,6 +85,37 @@ func TestOutputWrappedWouldBlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReturnedTicketReleasesErrorOnReuse(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{Commands: 1})
+	// Drop the caller's strong references before checking what the reused core retains.
+	ref := func() weak.Pointer[net.OpError] {
+		_, ticket, err := c.Request(requestFields, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cause := &net.OpError{Op: "write", Net: "tcp", Err: io.ErrClosedPipe}
+		c.Abort(cause)
+		if r, ok := ticket.Observe(); !ok || !r.Done || r.Err != cause {
+			t.Fatalf("ticket result = %+v, valid = %t", r, ok)
+		}
+		if err := ticket.Return(); err != nil {
+			t.Fatal(err)
+		}
+		if c.Err() != cause {
+			t.Fatal("returning the ticket changed the connection error")
+		}
+		return weak.Make(cause)
+	}()
+	if err := c.Reuse(zh2.ServerRole); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	if ref.Value() != nil {
+		t.Error("reused connection retains a returned ticket's error")
+	}
+	runtime.KeepAlive(c)
 }
 
 func TestRetirementPreservesCloseObservation(t *testing.T) {

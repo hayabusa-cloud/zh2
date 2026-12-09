@@ -8,7 +8,7 @@ If your urex handler reads and writes TCP bytes directly, give the HTTP/2 bindin
 | Identify a request | Use the `StreamRef` passed to `OnHeaders`, `OnData` and `OnReset`. Each stream has its own lifetime. |
 | Send a response | Call `StreamRef.SendHeaders` or `StreamRef.SendData`. The binding drives transport output. |
 | Apply stream policy | Set `zh2.Options.Check` for protocol operations. The urex runtime policy governs transport admission and resources. |
-| Shut down gracefully | Call `Conn.Drain` while the transport can still write, then call `Runtime.Shutdown`. |
+| Shut down gracefully | Call `Conn.Drain` on each connection and keep polling until those connections close. Then call `Runtime.Shutdown`. |
 
 If a send returns an admission error, the core has accepted none of the command. Once it returns a ticket, the core owns the remaining work. Read the result with `Ticket.Observe`. Even on failure, `Written` counts confirmed DATA bytes and `WireWritten` includes framing. Return the completed ticket to reclaim its slot.
 

@@ -62,17 +62,7 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			if !stopping && !c.revoked {
 				b.canResume(c)
 			}
-			result, ok := c.receipt.Observe()
-			if ok && result.Done && result.Released {
-				if c.resumeDenied && result.Err == urex.ErrClosed {
-					// The resume policy stopped this record. Host release fixes its final byte count.
-					result.Err = c.core.Err()
-				}
-				_ = c.output.Advance(result.Written, result.Err)
-				_ = c.receipt.Return()
-				c.receipt = urex.Receipt{}
-				c.output = zh2.Output{}
-			}
+			c.settleReceipt()
 		}
 		// A pending receipt keeps the check above. Settling it can run
 		// OnComplete, which may change policy before the next parser quantum.
@@ -90,16 +80,17 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 				_ = c.core.Drain(now.Add(b.opts.DrainTimeout))
 			}
 			c.core.Tick(now)
-			if !c.core.Closed() && c.receipt == (urex.Receipt{}) {
+			if !c.core.Closed() && !c.drainEndRequested && !c.outputEnd && c.receipt == (urex.Receipt{}) {
 				b.write(c)
 			}
 			if c.input.size == 0 || c.core.Err() != nil {
-				if c.core.Drained() && !c.ending {
+				if c.core.Drained() && !c.drainEndRequested && !c.outputEnd {
 					if err := b.stream.End(c.endpoint, urex.Output); err == nil {
-						c.ending = true
+						c.drainEndRequested = true
 					}
 				}
-				if c.outputEnd {
+				// An independent output end leaves the peer's input open.
+				if c.outputEnd && (c.drainEndRequested || c.core.Err() != nil) {
 					c.core.Abort(nil)
 				}
 			}
@@ -107,17 +98,7 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 		if c.core.Closed() || c.revoked || stopping {
 			cause := c.core.Err()
 			c.core.Abort(cause)
-			if c.record != (urex.Record{}) {
-				_ = c.record.Return()
-				c.record = urex.Record{}
-			}
-			if c.receipt == (urex.Receipt{}) {
-				if out, err := c.core.NextOutput(); err == nil {
-					if out.Discard() == zh2.ErrInvalidTransition {
-						_ = out.Advance(0, cause)
-					}
-				}
-			}
+			c.releaseOutput(cause)
 			if !c.revoked {
 				_ = b.stream.Abort(c.endpoint)
 				c.revoked = true
@@ -138,6 +119,35 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 		}
 	}
 	return state
+}
+
+func (c *connection) settleReceipt() {
+	result, ok := c.receipt.Observe()
+	if ok && result.Done && result.Released {
+		if c.resumeDenied && result.Err == urex.ErrClosed {
+			// Host release fixes the final byte count after a policy stop.
+			result.Err = c.core.Err()
+		}
+		_ = c.output.Advance(result.Written, result.Err)
+		_ = c.receipt.Return()
+		c.receipt = urex.Receipt{}
+		c.output = zh2.Output{}
+	}
+}
+
+// Once output admission has ended, NextOutput can only return a prior borrow.
+func (c *connection) releaseOutput(cause error) {
+	if c.record != (urex.Record{}) {
+		_ = c.record.Return()
+		c.record = urex.Record{}
+	}
+	if c.receipt == (urex.Receipt{}) {
+		if out, err := c.core.NextOutput(); err == nil {
+			if out.Discard() == zh2.ErrInvalidTransition {
+				_ = out.Advance(0, cause)
+			}
+		}
+	}
 }
 
 func (b *Binding) write(c *connection) {
@@ -167,7 +177,11 @@ func (b *Binding) write(c *connection) {
 	c.inPolicyCall = true
 	err = b.submitRecord(c, out)
 	c.finishPolicyCall(err)
-	if err != nil && err != iox.ErrWouldBlock {
+	if err == urex.ErrClosed && !c.revoked {
+		// End can close admission before ByteStream delivers its output-end hook.
+		c.core.OutputEnd()
+		c.releaseOutput(nil)
+	} else if err != nil && err != iox.ErrWouldBlock {
 		c.core.Abort(err)
 	}
 }

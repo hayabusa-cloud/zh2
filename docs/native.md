@@ -48,7 +48,11 @@ When the reply type of `sess.Recv` includes these alternatives, the dispatcher r
 
 ## Shutdown
 
-Use Conn.Drain with an explicit deadline before Runtime.Shutdown when graceful protocol completion is required. Peer-initiated drain without a deadline receives the configured DrainTimeout. The binding requests output shutdown after it processes queued input and the core drains. If both transport directions end before the next driver turn, the final end hook processes the remaining buffered bytes before reporting EOF. Each parser quantum gets its usual resume check. A complete exchange closes cleanly. An unfinished frame at EOF reports ErrProtocolError. The stopping Driver performs cleanup without initiating new wire output.
+For graceful shutdown, call `Conn.Drain` with a deadline on each live HTTP/2 connection. Keep calling `Runtime.Poll` so the binding can send GOAWAY and finish accepted streams. `OnClose` reports how each connection ended. Call `Runtime.Shutdown` after the connections have closed. Once runtime shutdown is requested, `ByteStream.Borrow` returns `urex.ErrClosed` for new output drafts.
+
+Peer-initiated drain without a deadline receives the configured DrainTimeout. The binding requests output shutdown after it processes queued input and the core drains. If both transport directions end before the next driver turn, the final end hook processes the remaining buffered bytes before reporting EOF. Each parser quantum gets its usual resume check. A complete exchange closes cleanly. An unfinished frame at EOF reports ErrProtocolError.
+
+If urex independently ends output, the binding closes command admission and returns any unsent record. Queued sends receive `zh2.ErrClosed`. For an accepted record the receipt determines the final byte count, including a partial frame. Peer DATA and resets can still arrive. An input frame that requires a reply on the closed transport ends the connection.
 
 Mandatory parent finalization immediately revokes the core and preserves output receipts and retained DATA. A resume check, output reservation or send can trigger finalization before returning its error. During that call, a newly revoked core reports Closed and Conn.Err reports ErrClosed. Once the call returns, Conn.Err and OnClose report its cause. A DATA command stopped by that refusal reports the same cause and keeps the exact byte counts from earlier receipts. An earlier terminal result takes precedence.
 

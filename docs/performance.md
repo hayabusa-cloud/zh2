@@ -8,7 +8,7 @@ Measure on the compiler, kernel, CPU and workload you intend to deploy. Separate
 go test -timeout 120s -run '^TestCore(Provisioned|Connect)Allocations$' .
 go test -timeout 120s -run '^$' -bench 'Benchmark(CoreExchange|FrameEncodeDirect)$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreRequestAdmission(AfterBurst)?$' -benchmem -benchtime=200ms -count=10 .
-go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldTickets$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCore(HeldTickets|FullCommandPool)$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldLoans$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreBlockedOutput(WithHeldTickets)?$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreRetirement$' -benchmem -benchtime=200ms -count=10 .
@@ -27,6 +27,8 @@ CoreRequestAdmission measures request admission, local reset before the first HE
 CoreRequestAdmissionAfterBurst measures the same refusal after a client has filled 512 slots and retired all but the last. The pool reserves its full capacity at construction. Stream scans visit only slots initialized during the current connection incarnation, so the last live request in this workload still requires a full scan.
 
 CoreHeldTickets measures a complete request and a final response on one persistent connection. Each endpoint has one available command slot after 0, 63 or 511 completed tickets. The measured exchange includes admission, frame processing and returning both new tickets.
+
+CoreFullCommandPool measures a refused DATA admission while the caller holds every completed ticket. It varies the pool from 16 to 4,097 slots on one open stream. An empty root word reports a full pool. When slots are available, admission selects the lowest one in at most three word reads.
 
 CoreHeldLoans measures receiving one empty DATA frame, attempting to retain it and returning any newly acquired loan. The cases cover an empty pool, one available slot and a full pool. Empty DATA isolates descriptor selection from payload copying and flow-control output. CoreExchange exercises retention with a nonempty payload.
 

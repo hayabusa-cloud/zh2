@@ -39,16 +39,16 @@ const outputBlockBytes = 8 << 10
 const maxRecordBytes = 2 * outputBlockBytes
 
 type connection struct {
-	core                                                *zh2.Conn
-	endpoint                                            urex.Endpoint
-	conn                                                urex.Conn
-	used, started, revoked, inputEnd, outputEnd, ending bool
-	inPolicyCall, resumeDenied                          bool
-	closeCause                                          closecause.Pending
-	input                                               inputBacklog
-	output                                              zh2.Output
-	record                                              urex.Record
-	receipt                                             urex.Receipt
+	core                                          *zh2.Conn
+	endpoint                                      urex.Endpoint
+	conn                                          urex.Conn
+	used, started, revoked, inputEnd, outputEnd   bool
+	drainEndRequested, inPolicyCall, resumeDenied bool
+	closeCause                                    closecause.Pending
+	input                                         inputBacklog
+	output                                        zh2.Output
+	record                                        urex.Record
+	receipt                                       urex.Receipt
 }
 
 // inputBacklog owns unread bytes after the ByteStream callback returns.
@@ -309,6 +309,14 @@ func (b *Binding) end(e urex.Endpoint, d urex.Direction) {
 		c.inputEnd = true
 	} else {
 		c.outputEnd = true
+		c.core.OutputEnd()
+		if c.receipt != (urex.Receipt{}) {
+			if !c.revoked {
+				b.canResume(c)
+			}
+			c.settleReceipt()
+		}
+		c.releaseOutput(nil)
 	}
 	if c.inputEnd && c.outputEnd && c.started && !c.revoked {
 		// ByteStream can finalize the parent as soon as this hook returns.

@@ -100,12 +100,13 @@ type Conn struct {
 	phase                          ConnPhase
 	generation, serial             uint64
 	started, ready, closePending   bool
-	abortSettled                   bool
+	abortSettled, outputEnded      bool
 	holds                          uint32 // stream pins, occupied command slots and retained DATA loans
 	err                            error
 	deadline                       time.Time
 	streams                        []streamSlot // initialized prefix, with capacity for every provisioned slot
 	commands                       []command
+	freeCommands                   commandSlots
 	loans                          []dataSlot
 	peer                           ConnSettings
 	lastPeer, lastAdmittedPeer     uint32 // highest peer opening seen and highest assigned a stream slot
@@ -175,7 +176,8 @@ func NewConn(role Role, o Options) (*Conn, error) {
 	}
 	c := &Conn{role: role, opts: o, generation: 1, phase: ConnClosed,
 		streams: make([]streamSlot, 0, o.Streams), commands: make([]command, o.Commands),
-		loans: make([]dataSlot, o.Loans), input: make([]byte, o.MaxFrameSize+9),
+		freeCommands: newCommandSlots(o.Commands),
+		loans:        make([]dataSlot, o.Loans), input: make([]byte, o.MaxFrameSize+9),
 		output:    make([]byte, min(o.MaxFrameSize, 16384)+9),
 		recvBlock: make([]byte, 0, o.HeaderBlockBytes), sendBlock: make([]byte, 0, o.HeaderBlockBytes),
 		headers: make([]Header, 0, o.HeaderFields), headerStorage: make([]byte, 0, o.HeaderBytes),
@@ -216,6 +218,10 @@ func (c *Conn) Start() error {
 	c.nextLocal, c.lastGoAway = 1, 0x7fffffff
 	c.settings, c.settingsOutstanding = true, true
 	c.preface = c.role == ClientRole
+	if c.outputEnded {
+		c.Abort(ErrClosed)
+		return ErrClosed
+	}
 	c.wake()
 	return nil
 }
@@ -272,7 +278,7 @@ func (c *Conn) Reuse(role Role) error {
 	enc.reset()
 	dec.reset()
 	*c = Conn{role: role, opts: o, phase: ConnClosed, generation: gen,
-		streams: ss[:0], commands: cs, loans: ls, freeLoan: c.freeLoan,
+		streams: ss[:0], commands: cs, freeCommands: c.freeCommands, loans: ls, freeLoan: c.freeLoan,
 		input: in, output: out, recvBlock: recvBlock, sendBlock: sendBlock,
 		headers: hs[:0], headerStorage: store[:0], controls: controls, barrier: -1,
 		encoder: HpackEncoder{dynTable: enc}, decoder: boundedDecoder{table: dec}}
@@ -287,7 +293,8 @@ func (c *Conn) wake() {
 
 // Drain rejects new application streams and sends GOAWAY while allowing
 // accepted work to finish. It wakes the binding on entry to drain or when a
-// later call supplies the first nonzero deadline.
+// later call supplies the first nonzero deadline. Starting a new drain after
+// [Conn.OutputEnd] returns ErrClosed because GOAWAY can no longer be sent.
 func (c *Conn) Drain(deadline time.Time) error {
 	if !c.started || c.Closed() {
 		return ErrClosed
@@ -298,6 +305,9 @@ func (c *Conn) Drain(deadline time.Time) error {
 			c.wake()
 		}
 		return nil
+	}
+	if c.outputEnded {
+		return ErrClosed
 	}
 	c.phase, c.deadline, c.goaway = ConnDraining, deadline, true
 	c.wake()

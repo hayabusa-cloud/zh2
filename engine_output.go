@@ -16,6 +16,7 @@ type outputState struct {
 	command, stream, n, offset, payload int
 	kind, flags                         uint8
 	final                               bool
+	finishOnRelease                     bool
 	credit                              int32
 }
 
@@ -68,6 +69,9 @@ func (o Output) Ready() (bool, error) {
 	if c.Closed() {
 		return false, c.closeError()
 	}
+	if c.outputEnded {
+		return false, c.outputEndError(x.command)
+	}
 	if x.withdrawn {
 		return false, c.withdrawalError(x)
 	}
@@ -96,6 +100,74 @@ func (c *Conn) closeError() error {
 	return ErrClosed
 }
 
+func (c *Conn) outputEndError(command int) error {
+	if command >= 0 && c.commands[command].err != nil {
+		return c.commands[command].err
+	}
+	return c.closeError()
+}
+
+// OutputEnd reports a permanent end of transport writes. It closes command
+// admission and settles queued writes. The owner must still Discard an
+// unaccepted Output or Advance an accepted one after the host releases it.
+// Peer input and retained DATA remain available. An outstanding mandatory
+// protocol response that cannot reach the wire ends the connection.
+func (c *Conn) OutputEnd() {
+	if c.outputEnded {
+		return
+	}
+	c.outputEnded = true
+	if c.Closed() {
+		return
+	}
+	c.barrier = -1
+	x := &c.out
+	if c.err != nil || c.settings || c.preface || c.goaway || c.controlN != 0 ||
+		x.live && !x.accepted && !x.withdrawn && x.requiredOnWire() {
+		c.missingOutput()
+		return
+	}
+	for i := range c.streams {
+		s := &c.streams[i]
+		if !s.used {
+			continue
+		}
+		if s.resetPending && !(x.live && x.accepted && x.kind == outReset && x.stream == i) {
+			c.missingOutput()
+			return
+		}
+		if c.role == ClientRole && !s.localOpened {
+			// The peer cannot reply to a request whose opening was never sent.
+			s.stream.Reset()
+			c.reap(i)
+		}
+		for link := s.commandHead; link != 0; {
+			j := int(link) - 1
+			link = c.commands[j].next // OnComplete can return this ticket or reset the stream.
+			if !x.live || x.command != j {
+				c.complete(j, c.outputEndError(j))
+			}
+		}
+	}
+	c.wake()
+}
+
+func (x *outputState) requiredOnWire() bool {
+	return x.kind == outPreface || x.kind == outSettings || x.kind == outControl || x.kind == outReset || x.kind == outGoAway
+}
+
+// Closing for an unsendable protocol reply preserves the host's result for
+// an already accepted final application frame on the same transport.
+func (c *Conn) missingOutput() error {
+	x := &c.out
+	if c.err == nil && x.live && x.accepted && x.kind == outCommand && x.final {
+		x.finishOnRelease = true
+	}
+	err := c.closeError()
+	c.Abort(err)
+	return err
+}
+
 func (c *Conn) withdrawalError(x *outputState) error {
 	if x.kind != outCommand || c.streams[x.stream].reset {
 		return ErrStreamReset
@@ -110,6 +182,9 @@ func (o Output) Accept() error {
 	x := o.lookup()
 	if x == nil {
 		return ErrStale
+	}
+	if !x.accepted && o.conn.outputEnded {
+		return o.conn.outputEndError(x.command)
 	}
 	if x.withdrawn {
 		if err := o.conn.withdrawalError(x); err != nil {
@@ -144,10 +219,12 @@ func (o Output) Accept() error {
 }
 
 // Advance records n newly confirmed wire bytes, including HTTP/2 framing,
-// after the host releases its borrow. On a live connection, when err is nil
+// after the host releases its borrow. While transport output is open, when err is nil
 // or matches [iox.ErrWouldBlock], Advance returns [iox.ErrWouldBlock] if a
 // suffix remains in [Output.Bytes] and nil when this output is complete.
-// A terminal write error records n before closing the connection. Use
+// After [Conn.OutputEnd], a partial frame records its last prefix and returns
+// the write's terminal error. A fully confirmed frame returns nil while the
+// parent is live. A terminal host error records n before closing the connection. Use
 // [Ticket.Observe] to check completion of a command that spans several outputs.
 func (o Output) Advance(n int, err error) error {
 	x := o.lookup()
@@ -175,6 +252,12 @@ func (o Output) Advance(n int, err error) error {
 		err = nil
 	}
 	if err != nil || c.Closed() {
+		if err == nil && x.finishOnRelease && x.offset == x.n {
+			x.live = false
+			c.complete(x.command, c.commands[x.command].err)
+			c.wake()
+			return nil
+		}
 		if err == nil {
 			err = c.closeError()
 		}
@@ -191,6 +274,19 @@ func (o Output) Advance(n int, err error) error {
 		return err
 	}
 	if x.offset != x.n {
+		if c.outputEnded {
+			x.live = false
+			cause := c.outputEndError(x.command)
+			if x.kind == outCommand {
+				c.complete(x.command, cause)
+			} else if x.requiredOnWire() {
+				c.Abort(cause)
+			} else if x.stream >= 0 {
+				c.reap(x.stream)
+			}
+			c.wake()
+			return cause
+		}
 		return iox.ErrWouldBlock
 	}
 	saved := *x
@@ -202,6 +298,8 @@ func (o Output) Advance(n int, err error) error {
 		if saved.final {
 			c.barrier = -1
 			c.complete(saved.command, cmd.err)
+		} else if c.outputEnded {
+			c.complete(saved.command, c.outputEndError(saved.command))
 		} else if cmd.err != nil && cmd.kind == FrameData {
 			c.complete(saved.command, cmd.err)
 		}
@@ -252,11 +350,12 @@ func (o Output) Discard() error {
 // NextOutput prepares at most one frame in provisioned storage, or returns
 // ErrWouldBlock when input, peer credit or application work is required.
 // Repeated calls while output is outstanding return the same capability.
+// Once that borrow ends, [Conn.OutputEnd] makes further calls return ErrClosed.
 func (c *Conn) NextOutput() (Output, error) {
 	if c.out.live {
 		return Output{c, c.generation, c.out.generation}, nil
 	}
-	if !c.started || c.Closed() {
+	if !c.started || c.Closed() || c.outputEnded {
 		return Output{}, ErrClosed
 	}
 	x := outputState{live: true, command: -1, stream: -1, generation: c.out.generation + 1}
@@ -422,6 +521,9 @@ func (c *Conn) prepareCommand(i int, x outputState) (Output, error) {
 }
 
 func (c *Conn) queueControl(typ, flags uint8, stream uint32, payload []byte) error {
+	if c.outputEnded {
+		return c.missingOutput()
+	}
 	if c.controlN == len(c.controls) {
 		c.Abort(ErrCapacity)
 		return ErrCapacity
