@@ -66,11 +66,8 @@ func (o Output) Ready() (bool, error) {
 		return false, ErrStale
 	}
 	c := o.conn
-	if c.Closed() {
-		return false, c.closeError()
-	}
-	if c.outputEnded {
-		return false, c.outputEndError(x.command)
+	if c.Closed() || c.outputEnded {
+		return false, c.outputError(x.command)
 	}
 	if x.withdrawn {
 		return false, c.withdrawalError(x)
@@ -100,8 +97,8 @@ func (c *Conn) closeError() error {
 	return ErrClosed
 }
 
-func (c *Conn) outputEndError(command int) error {
-	if command >= 0 && c.commands[command].err != nil {
+func (c *Conn) outputError(command int) error {
+	if c.outputEnded && command >= 0 && c.commands[command].err != nil {
 		return c.commands[command].err
 	}
 	return c.closeError()
@@ -145,7 +142,7 @@ func (c *Conn) OutputEnd() {
 			j := int(link) - 1
 			link = c.commands[j].next // OnComplete can return this ticket or reset the stream.
 			if !x.live || x.command != j {
-				c.complete(j, c.outputEndError(j))
+				c.complete(j, c.outputError(j))
 			}
 		}
 	}
@@ -184,7 +181,7 @@ func (o Output) Accept() error {
 		return ErrStale
 	}
 	if !x.accepted && o.conn.outputEnded {
-		return o.conn.outputEndError(x.command)
+		return o.conn.outputError(x.command)
 	}
 	if x.withdrawn {
 		if err := o.conn.withdrawalError(x); err != nil {
@@ -259,7 +256,7 @@ func (o Output) Advance(n int, err error) error {
 			return nil
 		}
 		if err == nil {
-			err = c.closeError()
+			err = c.outputError(x.command)
 		}
 		ci := x.command
 		kind := x.kind
@@ -276,7 +273,7 @@ func (o Output) Advance(n int, err error) error {
 	if x.offset != x.n {
 		if c.outputEnded {
 			x.live = false
-			cause := c.outputEndError(x.command)
+			cause := c.outputError(x.command)
 			if x.kind == outCommand {
 				c.complete(x.command, cause)
 			} else if x.requiredOnWire() {
@@ -299,7 +296,7 @@ func (o Output) Advance(n int, err error) error {
 			c.barrier = -1
 			c.complete(saved.command, cmd.err)
 		} else if c.outputEnded {
-			c.complete(saved.command, c.outputEndError(saved.command))
+			c.complete(saved.command, c.outputError(saved.command))
 		} else if cmd.err != nil && cmd.kind == FrameData {
 			c.complete(saved.command, cmd.err)
 		}

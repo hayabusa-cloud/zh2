@@ -85,6 +85,8 @@ At EOF, an incomplete frame or field block produces ErrProtocolError. At a frame
 
 Call `Conn.OutputEnd` when the transport permanently closes its write direction. New writes on a live stream return `ErrClosed`, and queued commands settle. Discard any unaccepted output. For accepted output, wait for host release and call `Advance` with the final confirmed byte count. A fully written final frame can still complete its ticket successfully. An unsendable suffix ends the ticket with its confirmed counts. Peer input and retained DATA remain available. If a required reply such as a PING acknowledgement can no longer be sent, the core closes the connection.
 
+When output ends with `ErrStreamReset` already recorded on a pending write, the ticket keeps that error on discard or host release. A terminal error reported by the transport supplies its own write result. In either case the ticket records the confirmed bytes, and `Conn.Err` keeps the connection's close cause.
+
 `Revoke` invalidates the connection without invoking callbacks. The binding then services `Abort`, releases the outstanding output and calls `NotifyClosed` on its owner. Each started connection with an `OnClose` observer owes that observer one call with the original close cause.
 
 A stream callback can abort its connection and finish using the headers or DATA it borrowed. A DATA callback can still retain its bytes until it returns. During that interval `Closed()` is true and `Retired()` is false. Before the binding can `Reuse` the connection, the stream callbacks must return, the close notification must be delivered, and all output, tickets and DATA loans must be released. A loan retained across the callback remains returnable after closure.

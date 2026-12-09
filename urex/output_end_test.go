@@ -89,12 +89,14 @@ func TestNativeOutputEndSettlesCommands(t *testing.T) {
 
 func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		size int
-		want error
+		name  string
+		size  int
+		reset bool
+		want  error
 	}{
-		{"whole frame", 100, nil},
-		{"one block of frame", 16384, zh2.ErrClosed},
+		{"whole frame", 100, false, nil},
+		{"one block of frame", 16384, false, zh2.ErrClosed},
+		{"one block after reset", 16384, true, zh2.ErrStreamReset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := outputPolicy(t, 1)
@@ -141,6 +143,11 @@ func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
 			if r, ok := body.Observe(); !ok || r.Done {
 				t.Fatalf("expected an outstanding receipt: %+v", r)
 			}
+			if tc.reset {
+				if err := stream.Reset(zh2.ErrCodeCancel); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := opts.Stream.End(ep, urex.Output); err != nil {
 				t.Fatal(err)
 			}
@@ -152,8 +159,11 @@ func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
 				t.Fatalf("peer received %d bytes, want frame prefix of %d", len(received), count)
 			}
 			want := zh2.Result{Done: true, Released: true, Written: count - 9, WireWritten: count, Err: tc.want}
-			if r, ok := body.Observe(); !ok || r != want || core.Closed() || policy.Stats().Used.Records != 0 {
-				t.Fatalf("receipt=%+v want=%+v closed=%t outstanding records=%d", r, want, core.Closed(), policy.Stats().Used.Records)
+			if r, ok := body.Observe(); !ok || r != want || core.Closed() != tc.reset || policy.Stats().Used.Records != 0 {
+				t.Errorf("receipt=%+v want=%+v closed=%t outstanding records=%d", r, want, core.Closed(), policy.Stats().Used.Records)
+			}
+			if tc.reset && core.Err() != zh2.ErrClosed {
+				t.Errorf("parent close cause = %v", core.Err())
 			}
 			if err := body.Return(); err != nil {
 				t.Fatal(err)

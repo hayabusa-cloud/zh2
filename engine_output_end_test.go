@@ -5,6 +5,7 @@
 package zh2_test
 
 import (
+	"io"
 	"testing"
 
 	"code.hybscloud.com/iox"
@@ -228,6 +229,74 @@ func TestMissingPingReplyPreservesAcceptedFrame(t *testing.T) {
 			}
 			if err := ticket.Return(); err != nil || !c.Retired() {
 				t.Fatalf("return=%v retired=%t", err, c.Retired())
+			}
+		})
+	}
+}
+
+func TestResetWriteAtOutputEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		accepted                         bool
+		wire                             int
+		hostErr, wantAdvance, wantTicket error
+	}{
+		{"discard", false, 0, nil, nil, zh2.ErrStreamReset},
+		{"partial receipt", true, 10, nil, zh2.ErrStreamReset, zh2.ErrStreamReset},
+		{"full receipt", true, 12, nil, nil, zh2.ErrStreamReset},
+		{"host failure", true, 10, io.ErrClosedPipe, io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := core(t, zh2.ClientRole, zh2.Options{})
+			s, opening, err := c.Request(requestFields, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			if err := opening.Return(); err != nil {
+				t.Fatal(err)
+			}
+			ticket, err := s.SendData([]byte("abc"), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.accepted {
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+			c.OutputEnd() // The queued RST_STREAM cannot reach the peer.
+			if r, ok := ticket.Observe(); !ok || r.Done || c.Err() != zh2.ErrClosed {
+				t.Fatalf("before release: ticket=%+v parent=%v", r, c.Err())
+			}
+			if tc.accepted {
+				if err := out.Advance(tc.wire, tc.hostErr); err != tc.wantAdvance {
+					t.Errorf("Advance returned %v, want %v", err, tc.wantAdvance)
+				}
+			} else {
+				if ready, err := out.Ready(); ready || err != zh2.ErrStreamReset {
+					t.Errorf("Ready returned %t, %v", ready, err)
+				}
+				if err := out.Accept(); err != zh2.ErrStreamReset {
+					t.Errorf("Accept returned %v", err)
+				}
+				if err := out.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := zh2.Result{Done: true, Released: true, WireWritten: tc.wire, Written: max(0, tc.wire-9), Err: tc.wantTicket}
+			if r, ok := ticket.Observe(); !ok || r != want || c.Err() != zh2.ErrClosed {
+				t.Errorf("after release: ticket=%+v want=%+v parent=%v", r, want, c.Err())
+			}
+			if err := ticket.Return(); err != nil || !c.Retired() {
+				t.Fatalf("Return=%v retired=%t", err, c.Retired())
 			}
 		})
 	}
