@@ -156,6 +156,75 @@ func testResetFieldBlockAdmission(t *testing.T, local bool) {
 	}
 }
 
+func TestOutputEndBetweenHeaderFrames(t *testing.T) {
+	for _, name := range []string{"between frames", "borrowed continuation"} {
+		t.Run(name, func(t *testing.T) {
+			var stream zh2.StreamRef
+			var completions int
+			server := core(t, zh2.ServerRole, zh2.Options{
+				HeaderBytes: 65536,
+				OnHeaders:   func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+				OnComplete:  func(zh2.Ticket) { completions++ },
+			})
+			client := core(t, zh2.ClientRole, zh2.Options{HeaderBytes: 65536, OnComplete: returning(t)})
+			if _, _, err := client.Request(requestFields, true); err != nil {
+				t.Fatal(err)
+			}
+			pump(t, client, server, 65536)
+			ticket, err := stream.SendHeaders([]zh2.Header{
+				{Name: ":status", Value: "200"},
+				{Name: "x-note", Value: strings.Repeat("v", 32768)},
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := server.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, _, err := zh2.ParseFrame(first.Bytes())
+			if err != nil || frame.Type != zh2.FrameHeaders || frame.HasFlag(zh2.FlagEndHeaders) {
+				t.Fatalf("expected the first frame of a split field block: type=%d flags=%d err=%v", frame.Type, frame.Flags, err)
+			}
+			wire := len(first.Bytes())
+			transfer(t, server, client, wire)
+			if err := stream.Reset(zh2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+			if r, ok := ticket.Observe(); !ok || r.Done || r.Err != zh2.ErrStreamReset || r.WireWritten != wire {
+				t.Fatalf("after reset: ticket=%+v, valid=%t", r, ok)
+			}
+			var next zh2.Output
+			if name == "borrowed continuation" {
+				next, err = server.NextOutput()
+				if err != nil {
+					t.Fatal(err)
+				}
+				frame, _, err := zh2.ParseFrame(next.Bytes())
+				if err != nil || frame.Type != zh2.FrameContinuation {
+					t.Fatalf("expected CONTINUATION: type=%d err=%v", frame.Type, err)
+				}
+			}
+			server.OutputEnd()
+			if next != (zh2.Output{}) {
+				if r, ok := ticket.Observe(); !ok || r.Done {
+					t.Fatalf("ticket before discard = %+v, valid=%t", r, ok)
+				}
+				if err := next.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := zh2.Result{Done: true, Released: true, WireWritten: wire, Err: zh2.ErrStreamReset}
+			if r, ok := ticket.Observe(); !ok || r != want || completions != 1 || server.Err() != zh2.ErrClosed {
+				t.Errorf("ticket=%+v want=%+v completions=%d parent=%v", r, want, completions, server.Err())
+			}
+			if err := ticket.Return(); err != nil || !server.Retired() {
+				t.Fatalf("Return=%v retired=%t", err, server.Retired())
+			}
+		})
+	}
+}
+
 func TestPeerResetWithdrawsStreamControl(t *testing.T) {
 	for _, kind := range []string{"stream-credit", "local-reset"} {
 		t.Run(kind, func(t *testing.T) {

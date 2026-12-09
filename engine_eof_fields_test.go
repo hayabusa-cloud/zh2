@@ -131,18 +131,21 @@ func TestInputEndAfterResetBetweenHeaderFrames(t *testing.T) {
 		if err = input(t, c, wire(zh2.FrameRSTStream, 0, 1, zh2.EncodeRSTStream(zh2.ErrCodeCancel))); err != nil {
 			t.Fatal(err)
 		}
-		want := error(zh2.ErrClosed)
+		wantParent, wantTicket := error(zh2.ErrClosed), error(zh2.ErrClosed)
 		if settle {
 			outputs(t, c)
-			want = nil
+			wantParent, wantTicket = nil, zh2.ErrStreamReset
 		}
 		r, ok := ticket.Observe()
 		if !ok || r.Done != settle || !settle && r.WireWritten != first {
 			t.Fatalf("before EOF with settle=%t, receipt=%+v", settle, r)
 		}
 		c.InputEnd()
-		if c.Err() != want || ticket.Return() != nil || !c.Retired() {
-			t.Fatalf("after EOF with settle=%t, cause=%v, want %v", settle, c.Err(), want)
+		if r, ok := ticket.Observe(); !ok || !r.Done || r.Err != wantTicket {
+			t.Fatalf("after EOF with settle=%t, ticket=%+v, want %v", settle, r, wantTicket)
+		}
+		if c.Err() != wantParent || ticket.Return() != nil || !c.Retired() {
+			t.Fatalf("after EOF with settle=%t, cause=%v, want %v", settle, c.Err(), wantParent)
 		}
 	}
 }

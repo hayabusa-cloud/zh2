@@ -351,7 +351,6 @@ func (c *Conn) Abort(err error) {
 	}
 	changed := !c.Closed()
 	c.Revoke(err)
-	err = c.closeError()
 	for i := range c.streams {
 		if c.streams[i].used && c.streams[i].stream.State != StreamClosed {
 			c.streams[i].stream.Reset()
@@ -360,7 +359,7 @@ func (c *Conn) Abort(err error) {
 	}
 	for i := range c.commands {
 		if c.commands[i].used && !c.commands[i].done && (!c.out.live || c.out.command != i) {
-			c.complete(i, err)
+			c.complete(i, c.outputError(i))
 			changed = true
 		}
 	}
