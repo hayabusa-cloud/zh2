@@ -5,38 +5,90 @@
 
 # zh2
 
-HTTP/2 for clients and servers owned by a urex runtime, with a bounded Go 1.27+ protocol core.
+`zh2` handles HTTP/2 for urex clients and servers. A service can return `ok` for `GET /healthz` and just the headers when a load balancer checks the same endpoint with HEAD. Each request comes with a `StreamRef` for its reply, even when several requests share a TCP connection.
 
-The root package owns frames, HPACK, streams, flow control and CONNECT. It performs no I/O and imports no runtime. The Linux `code.hybscloud.com/zh2/urex` binding realizes that core through one urex ByteStream and Driver. TCP, TLS/ALPN, WebSocket framing and application routing remain with their respective owners.
-
-## Setup
-
-Standalone builds of the native binding use the published `urex` release selected by [go.mod](go.mod). To develop both modules together, use a Go workspace.
-
-The core and native binding build with the standard Go toolchain, version 1.27 or later. The native binding runs on Linux 6.18 or later and directly supports cleartext HTTP/2 prior knowledge. Secure use requires a separate qualified TLS/ALPN byte binding. HTTP/1 Upgrade and server push are outside this implementation.
+The urex runtime owns the io_uring transport. On Linux, `code.hybscloud.com/zh2/urex` connects its `ByteStream` and `Driver` to a portable Go core that handles HTTP/2 frames, HPACK and flow control in bounded per-connection storage. The examples below use cleartext TCP, standard Go 1.27 or later and Linux 6.18 or later.
 
 ## Native middleware
 
-This server answers each request with HTTP status 204. It imports `code.hybscloud.com/urex` and `code.hybscloud.com/zh2` by their package names, and `code.hybscloud.com/zh2/urex` as `h2urex`.
+A service that only needs to acknowledge a ping can send `204 No Content` in one header block. Passing `true` to `SendHeaders` ends the response with those headers.
 
 ```go
-response := []zh2.Header{{Name: ":status", Value: "204"}}
-binding, err := h2urex.New(h2urex.Options{
-	Residents: 32,
-	Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-			for _, field := range fields {
-				if field.Name == ":method" {
-					if _, err := s.SendHeaders(response, true); err != nil {
-						_ = s.Reset(zh2.ErrCodeInternalError)
-					}
-					return
-				}
+pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
+ping := func(s zh2.StreamRef) error {
+	_, err := s.SendHeaders(pingHeaders, true)
+	return err
+}
+```
+
+### Return 200 OK
+
+For `/healthz`, both GET and HEAD return `200` and the same content type. GET also sends `ok` followed by a newline. HEAD can finish as soon as the headers are sent.
+
+```go
+okHeaders := []zh2.Header{
+	{Name: ":status", Value: "200"},
+	{Name: "content-type", Value: "text/plain; charset=utf-8"},
+}
+body := []byte("ok\n")
+health := func(s zh2.StreamRef, headOnly bool) error {
+	if _, err := s.SendHeaders(okHeaders, headOnly); err != nil || headOnly {
+		return err
+	}
+	_, err := s.SendData(body, true)
+	return err
+}
+```
+
+### Setup
+
+Define `ping` and `health` in the same setup function, then route requests to them in `OnHeaders`. HTTP/2 also delivers trailers to this callback. Looking for `:method` makes the handler reply just once per request.
+
+```go
+notFound := []zh2.Header{{Name: ":status", Value: "404"}}
+methodNotAllowed := []zh2.Header{
+	{Name: ":status", Value: "405"},
+	{Name: "allow", Value: "GET, HEAD"},
+}
+server := zh2.Options{
+	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
+		var method, path string
+		for _, field := range fields {
+			switch field.Name {
+			case ":method":
+				method = field.Value
+			case ":path":
+				path = field.Value
 			}
-		},
-		OnComplete: func(ticket zh2.Ticket) { _ = ticket.Return() },
+		}
+		if method == "" {
+			return
+		}
+		var err error
+		switch {
+		case path != "/ping" && path != "/healthz":
+			_, err = s.SendHeaders(notFound, true)
+		case method != "GET" && method != "HEAD":
+			_, err = s.SendHeaders(methodNotAllowed, true)
+		case path == "/ping":
+			err = ping(s)
+		default:
+			err = health(s, method == "HEAD")
+		}
+		if err != nil {
+			_ = s.Reset(zh2.ErrCodeInternalError)
+		}
 	},
-})
+	OnComplete: func(t zh2.Ticket) { _ = t.Return() },
+}
+```
+
+Every accepted write has a ticket. `OnComplete` returns it after the local write finishes. A successful `GET /healthz` uses two tickets, one for the headers and one for the body. If a write cannot be queued, this service resets the affected stream.
+
+To run the handler, import `code.hybscloud.com/zh2` and `code.hybscloud.com/urex` by their package names and alias `code.hybscloud.com/zh2/urex` as `h2urex`.
+
+```go
+binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: server})
 if err != nil {
 	panic(err)
 }
@@ -51,48 +103,113 @@ if err != nil {
 defer runtime.Shutdown()
 ```
 
-Call `Start`, then `Listen` for incoming server connections or `Connect` for outgoing client connections. Drive `Poll` on the same owner.
+After `runtime.Start(ctx)` succeeds, call `runtime.Listen("tcp4", addr)` and keep calling `runtime.Poll()` on the same goroutine. With `addr` set to `127.0.0.1:8080`, try the health check from another terminal.
 
-Incoming connections use the server role; outgoing connections use the client role. In `OnReady` a client can call `Conn.Request` immediately, or save `binding.Endpoint(core)` and use `binding.Request` on the same owner later. [Client and server examples](urex/example_test.go) show cold assembly and request creation.
+```sh
+curl --http2-prior-knowledge -i http://127.0.0.1:8080/healthz
+```
 
-`Configure` selects the single wire provider and transport Policy. `Middleware` attaches a fixed service graph; its owner lifecycle remains active when ordinary Handler observers are filtered. Typed stream guards run at the actual protocol edges, independently of transport Policy. [Binding guide](docs/native.md).
+You should see `HTTP/2 200` and a body of `ok` followed by a newline. Change `-i` to `-I` to send HEAD, or use `/ping` to see the empty 204 response. [Client and server examples](urex/example_test.go)
 
-The [two-request example](docs/native.md#waiting-for-a-response) shows how each caller receives its response after its stream retires.
+### Check a server from a urex client
+
+A urex client can run the same check with `HEAD /healthz`. Set `addr` to the server’s address, for example `127.0.0.1:8080`, and import `context` and `strconv`. This client opens one connection. When the server’s first SETTINGS frame arrives, `OnReady` submits the request. The reply comes through `OnHeaders`. A `103 Early Hints` leaves the check pending.
+
+```go
+request := []zh2.Header{
+	{Name: ":method", Value: "HEAD"},
+	{Name: ":scheme", Value: "http"},
+	{Name: ":authority", Value: addr},
+	{Name: ":path", Value: "/healthz"},
+}
+var (
+	status     int
+	requestErr error
+	ended      bool
+)
+client := zh2.Options{
+	OnReady: func(c *zh2.Conn) {
+		_, _, requestErr = c.Request(request, true)
+	},
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+		for _, field := range fields {
+			if field.Name != ":status" {
+				continue
+			}
+			if code, _ := strconv.Atoi(field.Value); code >= 200 {
+				status = code
+			}
+			return
+		}
+	},
+	OnReset: func(zh2.StreamRef, uint32) { ended = true },
+	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnComplete: func(t zh2.Ticket) {
+		result, _ := t.Observe()
+		requestErr = result.Err
+		_ = t.Return()
+	},
+}
+```
+
+Create the client binding with `h2urex.New(h2urex.Options{Residents: 1, Core: client})` and configure its runtime options as in the server example. A peer can refuse TCP after `Connect` returns, before `OnReady` runs. This probe has its own runtime, so it can record the cause in a urex error handler.
+
+```go
+var transportErr error
+var events urex.ServeMux
+events.OnError(func(_ context.Context, err error) {
+	if transportErr == nil {
+		transportErr = err
+	}
+})
+handler := binding.Middleware()(&events)
+```
+
+Pass `handler` and the configured options to `urex.NewRuntime`. After `Start` succeeds, check the error from `runtime.Connect("tcp4", addr)` and poll on the same goroutine. Give the probe a deadline, back off when `Poll` returns `iox.ErrWouldBlock`, and surface any terminal polling error.
+
+Read `status` first, even after a reset or close. Expect `200` for `/healthz` and `204` for `/ping`. If `status` is still zero, stop on a transport error (`transportErr`), a terminal request error (`requestErr`), or a reset or close (`ended`).
+
+To retry a request refused with `iox.ErrWouldBlock` on a healthy connection, save `binding.Endpoint(c)` in `OnReady` and call `binding.Request` on that endpoint once capacity returns. If several requests share a connection, keep a result for each `StreamRef`. [Two requests sharing a connection](docs/native.md#waiting-for-a-response)
 
 ## Core API
 
-| Surface | Purpose |
-|---|---|
-| `NewConn(ServerRole/ClientRole, Options)` | Provision bounded connection storage |
-| `Start`, `Input`, `InputEnd` | Explicit activation and counted input |
-| `Request`, `StreamRef.SendHeaders/SendData/Reset` | Client requests and stream commands |
-| `Ticket.Observe/Return` | Local completion and command capacity return |
-| `NextOutput`, `Output.Ready/Accept/Advance/Discard` | Immutable output and exact host feedback |
-| `DataChunk.Retain`, `DataLoan.Return` | Explicit DATA retention and credit return |
-| `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` | Protocol shutdown and resource retirement |
-| `Options.Check` | Typed admission, delivery and resume guards |
-| Frame, payload, SETTINGS and HPACK helpers | Standalone wire building blocks |
+The binding drives the core on one serialized owner. A successful `Request`, `SendHeaders` or `SendData` copies its input and returns a ticket. On `iox.ErrWouldBlock`, capacity may return and the caller can try again. Once a command is accepted, follow its ticket through completion. `Written` counts locally confirmed DATA bytes. The peer’s response is a separate observation.
 
-Serialize calls on one owner. Constructors allocate execution storage; accepted commands copy their complete input into it. An error from admission accepts nothing. Once accepted, a command owns its remaining output: observe its ticket instead of retrying the original command. `Written` counts local DATA progress; it never proves remote application receipt.
+| Task | API |
+|---|---|
+| Provision and start a client or server connection | `NewConn`, `Start` |
+| Feed bytes and signal end of input | `Input`, `InputEnd` |
+| Open a request, send a response or reset a stream | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
+| Read a local write result and free its slot | `Ticket.Observe`, `Ticket.Return` |
+| Hand output to a transport and report progress | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| Keep DATA after the callback and return it later | `DataChunk.Retain`, `DataLoan.Return` |
+| Drain, abort or reuse a connection | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
+| Check stream admission, delivery and output resumption | `Options.Check` |
+
+The root package also exposes frame, payload, SETTINGS and HPACK helpers. In the native binding, `Configure` selects the wire provider and transport policy. Connection I/O continues even when an application handler filters ordinary notifications. [Native binding guide](docs/native.md)
 
 ## Input, output and retention
 
-`Input(p, quantum)` reports the consumed prefix `p[:n]`. On `ErrMore`, pass `p[n:]` to the next service turn. On `ErrWouldBlock`, wait for more input bytes. A complete HEADERS frame can consume the last supplied byte and return `nil` while its field block awaits CONTINUATION.
+`Input(p, quantum)` returns the number of bytes consumed. On `iox.ErrMore`, pass `p[n:]` on the next turn. On `iox.ErrWouldBlock`, wait for more input. If the supplied bytes end exactly at a HEADERS frame, `Input` can return `nil` while the field block still awaits CONTINUATION.
 
-Header fields and DATA are callback-scoped borrows. `DataChunk.Retain` copies into separately provisioned storage; return the loan exactly once, including after reset or connection closure. Retention never pins the raw transport input needed for control frames.
+Header fields and DATA are borrowed for the duration of their callbacks. Copy any headers you need later. `DataChunk.Retain` copies DATA into separate storage, leaving transport input free for control frames. Return the loan exactly once, including after a reset or close.
 
-A standalone binding checks `Output.Ready` immediately before host admission, calls `Accept` after successful admission, and calls `Advance(n, err)` only after the host releases those bytes. An unadmitted DATA reservation blocked by new SETTINGS can be discarded back to its command so control output proceeds. [Execution contract](docs/core.md).
+When driving output directly, check `Output.Ready` immediately before submitting the bytes. Call `Accept` once the transport accepts them and `Advance(n, err)` after it releases them. If new SETTINGS block a DATA frame before submission, `Discard` frees the output for control frames and keeps the DATA command queued. [Core execution contract](docs/core.md)
 
 ## CONNECT and shutdown
 
-The engine supports ordinary CONNECT and RFC 8441 Extended CONNECT. A server enables Extended CONNECT with `EnableConnect`. The client can send it as soon as it receives the enabling setting. On the server, the tunnel opens when the core accepts the successful 2xx response for output. On the client, it opens when the core receives and validates that response. `StreamRef.Tunnel` reports whether the tunnel is open. A higher-level protocol such as WebSocket checks its own handshake.
+The native binding starts cleartext HTTP/2 with the connection preface (prior knowledge). HTTPS requires a separate TLS byte-stream binding that negotiates `h2` with ALPN. HTTP/1 Upgrade and server push fall outside the supported profile.
 
-Call `Conn.Drain(deadline)` while the transport can still accept output. It rejects new requests and lets accepted work finish. The first nonzero deadline supplied to `Drain` stays in effect. If outstanding tickets or DATA loans cause `Runtime.Shutdown` to return `urex.ErrDrainTimeout`, return them and retry `Shutdown` on the same runtime.
+Ordinary CONNECT and RFC 8441 Extended CONNECT both open tunnels. Set `EnableConnect` on the server to advertise Extended CONNECT. The client can use it as soon as it receives that setting. The server enters the tunnel when it accepts the successful 2xx headers for output. The client enters when it receives and validates them. `StreamRef.Tunnel` reports this state. A higher-level protocol such as WebSocket checks its own handshake.
+
+To shut down gracefully, call `Conn.Drain(deadline)` while the transport can still write, then keep polling as accepted streams finish. Draining closes admission to new requests and keeps the first nonzero deadline. If `Runtime.Shutdown` returns `urex.ErrDrainTimeout` with tickets or DATA loans outstanding, return them and retry `Shutdown` on the same runtime.
 
 ## Verification and performance
 
-Run `go test -count=1 .` for the portable core. The native tests exercise io_uring and loopback on Linux 6.18 or later. [Test commands](agents/verification.md).
+Standalone builds use the published `urex` version selected in the module manifest. A Go workspace lets you develop both modules together. [Module dependencies](go.mod)
 
-The native binding copies HTTP/2 output into urex-owned buffers. Measure connection setup separately from exchanges on a provisioned connection. [Benchmarks and allocation checks](docs/performance.md).
+Run `go test -count=1 .` for the portable core. The native tests use io_uring and loopback on Linux 6.18 or later. [Test commands](agents/verification.md)
+
+The native binding copies HTTP/2 output into urex-owned buffers. Measure connection setup separately from exchanges on a connection that is already open. [Benchmarks and allocation checks](docs/performance.md)
 
 [Moving a urex handler to HTTP/2](docs/migration.md) · [Contributor guide](AGENTS.md)

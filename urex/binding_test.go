@@ -30,7 +30,7 @@ func native(t *testing.T, core zh2.Options) (*urex.Runtime, *h2urex.Binding) {
 	return nativeWith(t, h2urex.Options{Residents: 2, Quantum: 2, Core: core}, nil)
 }
 
-func nativeWith(t *testing.T, opts h2urex.Options, wrap func(urex.Handler) urex.Handler) (*urex.Runtime, *h2urex.Binding) {
+func nativeWith(t *testing.T, opts h2urex.Options, mount func(urex.Middleware) urex.Handler) (*urex.Runtime, *h2urex.Binding) {
 	t.Helper()
 	b, err := h2urex.New(opts)
 	if err != nil {
@@ -41,11 +41,10 @@ func nativeWith(t *testing.T, opts h2urex.Options, wrap func(urex.Handler) urex.
 		t.Fatal(err)
 	}
 	o.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
-	h := b.Middleware()(urex.NoopHandler{})
-	if wrap != nil {
-		h = wrap(h)
+	if mount == nil {
+		mount = func(bind urex.Middleware) urex.Handler { return bind(urex.NoopHandler{}) }
 	}
-	rt, err := urex.NewRuntime(h, o)
+	rt, err := urex.NewRuntime(mount(b.Middleware()), o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,8 +59,8 @@ func nativeWith(t *testing.T, opts h2urex.Options, wrap func(urex.Handler) urex.
 	return rt, b
 }
 
-func suppress(h urex.Handler) urex.Handler {
-	return urex.Apply(h,
+func suppress(bind urex.Middleware) urex.Handler {
+	return urex.Apply(bind(urex.NoopHandler{}),
 		urex.AcceptMiddleware(func(urex.Handler) func(context.Context, urex.Conn, urex.Listener) {
 			return func(context.Context, urex.Conn, urex.Listener) {}
 		}),
@@ -235,19 +234,39 @@ func TestNativeFailedConnectNeverActivatesCore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	ready, closed := 0, 0
-	rt, b := native(t, zh2.Options{OnReady: func(*zh2.Conn) { ready++ }, OnClose: func(*zh2.Conn, error) { closed++ }})
-	conn, err := rt.Connect("tcp4", addr)
+	defer ln.Close()
+	peer, err := net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
 	if err != nil {
-		return
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	var events urex.ServeMux
+	var transportErr error
+	var disconnected urex.Conn
+	events.OnError(func(_ context.Context, err error) { transportErr = err })
+	events.OnDisconnect(func(_ context.Context, conn urex.Conn) { disconnected = conn })
+	ready, closed := 0, 0
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Core: zh2.Options{
+		OnReady: func(*zh2.Conn) { ready++ },
+		OnClose: func(*zh2.Conn, error) { closed++ },
+	}}, func(bind urex.Middleware) urex.Handler { return bind(&events) })
+	// The peer keeps its local TCP port bound without listening on it.
+	conn, err := rt.Connect("tcp4", peer.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("submit connect: %v", err)
 	}
 	e, ok := rt.Endpoint(conn)
 	if !ok {
 		t.Fatal("pending endpoint missing")
 	}
 	poll(t, rt, func() bool { _, ok := rt.Endpoint(conn); return !ok })
+	if !iox.IsFailure(transportErr) {
+		t.Fatalf("refused connection reported transport error %v", transportErr)
+	}
+	if disconnected != conn {
+		t.Fatalf("disconnect identified connection %v, want %v", disconnected, conn)
+	}
 	if _, ok = b.Connection(e); ok || ready != 0 || closed != 0 {
 		t.Fatal("failed connect activated protocol")
 	}

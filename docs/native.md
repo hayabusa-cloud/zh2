@@ -2,7 +2,9 @@
 
 Import `code.hybscloud.com/zh2/urex` with an alias such as `h2urex`. Construct the binding, call Configure, and install Middleware before NewRuntime. The graph is fixed after assembly. One binding owns one ByteStream; competing framed or raw providers are rejected. Optional typed protocol children belong in Middleware's cold child list.
 
-The binding creates server cores for inbound admissions and client cores for outbound admissions. The `ByteStream` open hook associates the native endpoint with its HTTP/2 core. The driver checks `urex.ResumeFrontier` before starting that core. Filtered Accept or Connect observers do not suppress activation. Failed connects do not activate a core.
+The binding assigns a server core to each accepted inbound connection and a client core when an outbound TCP connection succeeds. The `ByteStream` open hook associates the native endpoint with its HTTP/2 core. The driver checks `urex.ResumeFrontier` before starting the core, even when middleware filters the accept or connect notification.
+
+`Runtime.Connect` can return a handle while TCP is still connecting. If the peer then refuses the connection, urex reports the cause through `Handler.HandleError`. HTTP/2 never starts, so neither `OnReady` nor `OnClose` runs. A single-connection probe can finish on that error. On a shared runtime, the error callback receives only the context and cause. `ServeMux.OnDisconnect` identifies the closing connection by its `urex.Conn`.
 
 If the opening bytes differ from `ClientPreface`, the server aborts its HTTP/2 core immediately. If those bytes match but a PING arrives in place of the initial SETTINGS, the core queues a GOAWAY with PROTOCOL_ERROR. The driver can send it while the transport remains writable.
 

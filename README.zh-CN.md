@@ -1,39 +1,91 @@
-# zh2
-
-适用于由 urex 运行时管理的客户端和服务端的 HTTP/2 库，协议核心使用 Go 1.27+，容量有界。
-
 [English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-根包负责帧、HPACK、流、流量控制与 CONNECT，不执行 I/O，也不导入运行时。`code.hybscloud.com/zh2/urex` 通过一个 ByteStream 和 Driver 将核心接入 urex。TCP、TLS/ALPN、WebSocket 帧和应用路由由各自的层负责。
+# zh2
 
-## 环境与安装
+`zh2` 为 urex 客户端和服务端提供 HTTP/2 支持。一个服务可以在收到 `GET /healthz` 时返回一行 `ok`，在负载均衡器发来 HEAD 请求时只返回响应头。每个请求都带有自己的 `StreamRef`，即使多个请求共用一条 TCP 连接，处理函数也能沿各自的流回复。
 
-单独构建原生绑定时，Go 会使用 [go.mod](go.mod) 指定的 `urex` 已发布版本。如需同时开发这两个模块，可以使用 Go 工作区。
-
-核心和原生绑定均可使用 Go 1.27 或更高版本的标准工具链构建。原生绑定在 Linux 6.18 或更高版本上运行，直接支持明文 HTTP/2 prior knowledge。TLS/ALPN 需要单独的合格字节流绑定；不支持 HTTP/1 Upgrade 或服务端推送。
+底层的 io_uring 传输由 urex 运行时管理。在 Linux 上，`code.hybscloud.com/zh2/urex` 通过 urex 的 `ByteStream` 和 `Driver` 驱动可移植的 Go 协议核心。核心在每条连接预留的空间内处理 HTTP/2 帧、HPACK 和流量控制。以下示例使用明文 TCP，运行环境为标准 Go 1.27 或更高版本及 Linux 6.18 或更高版本。
 
 ## urex 中间件
 
-这个服务端为每个请求返回 HTTP 状态码 204。示例按包名导入 `code.hybscloud.com/urex` 和 `code.hybscloud.com/zh2`，并为 `code.hybscloud.com/zh2/urex` 指定别名 `h2urex`。
+探测请求只需要一个应答时，服务端可以用一个头块返回 `204 No Content`。传给 `SendHeaders` 的 `true` 表示响应随头块结束。
 
 ```go
-response := []zh2.Header{{Name: ":status", Value: "204"}}
-binding, err := h2urex.New(h2urex.Options{
-	Residents: 32,
-	Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-			for _, field := range fields {
-				if field.Name == ":method" {
-					if _, err := s.SendHeaders(response, true); err != nil {
-						_ = s.Reset(zh2.ErrCodeInternalError)
-					}
-					return
-				}
+pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
+ping := func(s zh2.StreamRef) error {
+	_, err := s.SendHeaders(pingHeaders, true)
+	return err
+}
+```
+
+### 返回 200 OK
+
+在 `/healthz` 上，GET 和 HEAD 返回相同的状态码 `200` 和内容类型。GET 还会发送一行 `ok`，末尾带换行符。HEAD 的响应则在发送完响应头后结束。
+
+```go
+okHeaders := []zh2.Header{
+	{Name: ":status", Value: "200"},
+	{Name: "content-type", Value: "text/plain; charset=utf-8"},
+}
+body := []byte("ok\n")
+health := func(s zh2.StreamRef, headOnly bool) error {
+	if _, err := s.SendHeaders(okHeaders, headOnly); err != nil || headOnly {
+		return err
+	}
+	_, err := s.SendData(body, true)
+	return err
+}
+```
+
+### 配置服务端
+
+在同一个配置函数里定义 `ping` 和 `health`，然后在 `OnHeaders` 中按路径分派请求。HTTP/2 的尾部字段也会触发这个回调，先找 `:method` 就能保证一个请求只回复一次。
+
+```go
+notFound := []zh2.Header{{Name: ":status", Value: "404"}}
+methodNotAllowed := []zh2.Header{
+	{Name: ":status", Value: "405"},
+	{Name: "allow", Value: "GET, HEAD"},
+}
+server := zh2.Options{
+	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
+		var method, path string
+		for _, field := range fields {
+			switch field.Name {
+			case ":method":
+				method = field.Value
+			case ":path":
+				path = field.Value
 			}
-		},
-		OnComplete: func(ticket zh2.Ticket) { _ = ticket.Return() },
+		}
+		if method == "" {
+			return
+		}
+		var err error
+		switch {
+		case path != "/ping" && path != "/healthz":
+			_, err = s.SendHeaders(notFound, true)
+		case method != "GET" && method != "HEAD":
+			_, err = s.SendHeaders(methodNotAllowed, true)
+		case path == "/ping":
+			err = ping(s)
+		default:
+			err = health(s, method == "HEAD")
+		}
+		if err != nil {
+			_ = s.Reset(zh2.ErrCodeInternalError)
+		}
 	},
-})
+	OnComplete: func(t zh2.Ticket) { _ = t.Return() },
+}
+```
+
+每条受理的写命令都会得到一张票据。本地写入完成时，`OnComplete` 归还票据，槽位便可再次使用。一次成功的 `GET /healthz` 用两张票据，响应头和正文各一张。如果写命令无法入队，这个服务会重置当前流。
+
+要运行这个服务，按包名导入 `code.hybscloud.com/zh2` 和 `code.hybscloud.com/urex`，并为 `code.hybscloud.com/zh2/urex` 指定别名 `h2urex`。
+
+```go
+binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: server})
 if err != nil {
 	panic(err)
 }
@@ -48,33 +100,113 @@ if err != nil {
 defer runtime.Shutdown()
 ```
 
-调用 `Start` 后，用 `Listen` 接受连接或用 `Connect` 发起连接，并在同一运行时所有者上调用 `Poll`。
+`runtime.Start(ctx)` 成功后，用 `runtime.Listen("tcp4", addr)` 监听，并在同一个 goroutine 中持续调用 `runtime.Poll()`。将 `addr` 设为 `127.0.0.1:8080` 后，可以在另一个终端检查服务。
 
-按顺序调用 `h2urex.New`、`binding.Configure` 和 `binding.Middleware`，然后创建 Runtime。入站连接使用服务端角色，出站连接使用客户端角色；客户端可在 `OnReady` 中直接调用 `Conn.Request`，也可保存 `binding.Endpoint(core)` 返回的端点，稍后在同一运行时所有者上调用 `binding.Request`。普通 Handler 通知被过滤时，强制生命周期管理仍然生效。
+```sh
+curl --http2-prior-knowledge -i http://127.0.0.1:8080/healthz
+```
 
-[客户端和服务端示例](urex/example_test.go) · [绑定指南](docs/native.md) · [核心契约](docs/core.md)
+输出应包含 `HTTP/2 200` 和一行 `ok`。把 `-i` 改为 `-I` 就会发送 HEAD，访问 `/ping` 则会收到没有正文的 204。[客户端和服务端示例](urex/example_test.go)
 
-服务端接纳 CONNECT 的 2xx 响应后才能进入隧道；客户端必须收到经过验证的 2xx 响应。扩展 CONNECT 依赖对端启用设置，不额外等待 SETTINGS ACK。高级协议保留自己的握手验证。
+### 用 urex 客户端检查服务
 
-正常关闭时，先调用 `Conn.Drain(deadline)`，再调用 `Runtime.Shutdown`。`Drain` 采用首次传入的非零截止时间。如果仍有未归还的票据或借出的 DATA，且 `Shutdown` 返回 `urex.ErrDrainTimeout`，请将它们归还，然后在同一运行时上重试 `Shutdown`。
+客户端可以用 `HEAD /healthz` 检查刚才的服务。将 `addr` 设为服务端地址，例如 `127.0.0.1:8080`，并导入 `context` 和 `strconv`。这次检查只建立一条连接。收到服务端的首个 SETTINGS 帧时，`OnReady` 提交请求，随后 `OnHeaders` 接收响应。收到 `103 Early Hints` 时仍要等待最终状态码。
 
-[双请求示例](docs/native.md#waiting-for-a-response)展示了流关闭后，两个调用方如何分别取得各自的响应。
+```go
+request := []zh2.Header{
+	{Name: ":method", Value: "HEAD"},
+	{Name: ":scheme", Value: "http"},
+	{Name: ":authority", Value: addr},
+	{Name: ":path", Value: "/healthz"},
+}
+var (
+	status     int
+	requestErr error
+	ended      bool
+)
+client := zh2.Options{
+	OnReady: func(c *zh2.Conn) {
+		_, _, requestErr = c.Request(request, true)
+	},
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+		for _, field := range fields {
+			if field.Name != ":status" {
+				continue
+			}
+			if code, _ := strconv.Atoi(field.Value); code >= 200 {
+				status = code
+			}
+			return
+		}
+	},
+	OnReset: func(zh2.StreamRef, uint32) { ended = true },
+	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnComplete: func(t zh2.Ticket) {
+		result, _ := t.Observe()
+		requestErr = result.Err
+		_ = t.Return()
+	},
+}
+```
 
-## 使用模型
+用 `h2urex.New(h2urex.Options{Residents: 1, Core: client})` 创建客户端绑定，按服务端示例配置运行时选项。即使 `Connect` 已经返回，TCP 连接仍可能在调用 `OnReady` 前被拒绝。这次检查独占一个运行时，可以在 urex 的错误回调中记录原因。
 
-- `NewConn(ServerRole/ClientRole, Options)` 预分配存储，`Start` 明确激活连接。
-- 客户端用 `Request` 发起请求，服务端用 `StreamRef.SendHeaders/SendData` 响应。
-- 接纳成功会复制整个输入并返回 Ticket；失败不接纳任何数据。成功后观察 Ticket，不要重试原命令。完成后调用 Return。
-- `Input(p, quantum)` 返回从 `p` 开头已消费的字节数 `n`。遇到 `ErrMore` 时，在下一个处理轮次传入 `p[n:]`；遇到 `ErrWouldBlock` 时，等待新的输入字节。完整的 HEADERS 帧恰好用完输入时，即使字段块仍在等待 CONTINUATION，调用也可以返回 `nil`。
-- 字段和 DATA 是回调期间的借用。DataChunk.Retain 将数据复制到独立存储，DataLoan.Return 精确归还一次，即使连接已关闭。
-- Output.Ready、Accept 和 Advance 将主机接纳、准确写入进度与存储释放分开。Written 不代表远端应用收到数据。
+```go
+var transportErr error
+var events urex.ServeMux
+events.OnError(func(_ context.Context, err error) {
+	if transportErr == nil {
+		transportErr = err
+	}
+})
+handler := binding.Middleware()(&events)
+```
 
-所有调用由同一所有者串行执行。Options.Check 在命令接纳、协议交付及输出恢复处执行有类型的检查。
+将 `handler` 和配置好的选项传给 `urex.NewRuntime`。`Start` 成功后，检查 `runtime.Connect("tcp4", addr)` 返回的错误，再在同一个 goroutine 中轮询。为检查设定截止时间，`Poll` 返回 `iox.ErrWouldBlock` 时退避等待，遇到无法继续轮询的错误时将其返回给调用方。
+
+即使流已重置或连接已关闭，也先读 `status`。`/healthz` 的预期状态码是 `200`，`/ping` 是 `204`。如果 `status` 仍为零，遇到传输错误（`transportErr`）、无法重试的请求错误（`requestErr`）、流重置或连接关闭（`ended`）就结束检查。
+
+要在连接仍可用时重试因 `iox.ErrWouldBlock` 未被受理的请求，可在 `OnReady` 中保存 `binding.Endpoint(c)` 返回的端点，等有空闲容量后在该端点上调用 `binding.Request`。同一连接上有多个请求时，按 `StreamRef` 分别保存结果。[在一条连接上处理两个请求](docs/native.md#waiting-for-a-response)
+
+## 核心 API
+
+绑定在同一个 goroutine 中串行驱动核心。`Request`、`SendHeaders` 和 `SendData` 成功时会复制输入并返回票据。遇到 `iox.ErrWouldBlock`，调用方可以等容量恢复后重试。命令一经受理，就通过它的票据跟踪到完成。`Written` 记录本地确认写入的 DATA 字节数，对端的响应则通过接收回调到达。
+
+| 操作 | API |
+|---|---|
+| 为客户端或服务端连接分配资源并启动连接 | `NewConn`, `Start` |
+| 传入字节并通知输入结束 | `Input`, `InputEnd` |
+| 发起请求、发送响应或重置流 | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
+| 读取本地写入结果并释放槽位 | `Ticket.Observe`, `Ticket.Return` |
+| 向传输层提交输出并报告进度 | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| 在回调后保留 DATA 并于使用完毕后归还 | `DataChunk.Retain`, `DataLoan.Return` |
+| 排空、中止或复用连接 | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
+| 检查流的准入、数据交付和输出恢复 | `Options.Check` |
+
+根包还提供帧、载荷、SETTINGS 和 HPACK 的编解码工具。原生绑定通过 `Configure` 选择字节流提供方和传输策略。应用层即使过滤常规处理函数通知，绑定仍会继续驱动连接的 I/O。[原生绑定指南](docs/native.md)
+
+## 输入、输出与数据保留
+
+`Input(p, quantum)` 返回已消费的字节数。遇到 `iox.ErrMore`，在下一轮传入 `p[n:]`。遇到 `iox.ErrWouldBlock`，等待更多输入。如果提供的字节恰好在一个 HEADERS 帧末尾用完，`Input` 可能返回 `nil`，此时头块仍在等待 CONTINUATION。
+
+头字段和 DATA 只在各自的回调期间借用。如果稍后还要使用头字段，请先复制。`DataChunk.Retain` 将 DATA 复制到独立的存储区，传输层的输入缓冲区仍可接收控制帧。每份借出的数据都要归还一次，即使流已重置或连接已经关闭。
+
+直接驱动输出时，在向传输层提交字节前检查 `Output.Ready`。传输层受理后调用 `Accept`，释放这些字节后再调用 `Advance(n, err)`。如果新的 SETTINGS 暂时阻止了尚未提交的 DATA 帧，`Discard` 可以让出输出位置，先发送控制帧，原 DATA 命令仍在队列中。[核心执行契约](docs/core.md)
+
+## CONNECT 与关闭
+
+原生绑定在明文 TCP 上直接从 HTTP/2 连接前言开始通信，即 prior knowledge 模式。HTTPS 需要单独的 TLS 字节流绑定，通过 ALPN 协商 `h2`。HTTP/1 Upgrade 和服务端推送不在支持范围内，路由由应用决定。
+
+普通 CONNECT 和 RFC 8441 扩展 CONNECT 都可以建立隧道。服务端设置 `EnableConnect` 即可通告对扩展 CONNECT 的支持。客户端收到该设置后即可使用。服务端在核心受理待发送的 2xx 响应头时进入隧道，客户端在收到并验证这些响应头后进入隧道。`StreamRef.Tunnel` 可查询当前状态。WebSocket 等上层协议自行验证握手。
+
+要平稳关闭连接，请在传输层仍可写入时调用 `Conn.Drain(deadline)`，然后继续轮询，让已受理的流完成。进入排空阶段后，连接不再接受新请求，并沿用首次传入的非零截止时间。如果 `Runtime.Shutdown` 返回 `urex.ErrDrainTimeout`，且仍有未归还的票据或借出的 DATA，请将其归还，再在同一运行时上重试 `Shutdown`。
 
 ## 验证与性能
 
-运行 `go test -count=1 .` 测试可移植核心。原生测试在 Linux 6.18 或更高版本上使用 io_uring 和回环接口。[测试命令](agents/verification.md)
+单独构建时，Go 使用模块清单指定的 `urex` 发布版本。要同时开发两个模块，可以使用 Go 工作区。[模块依赖](go.mod)
 
-原生绑定将 HTTP/2 输出复制到 urex 拥有的缓冲区。请分别测量连接初始化和在已初始化连接上收发请求的开销。[基准测试与内存分配检查](docs/performance.md)
+运行 `go test -count=1 .` 测试可移植核心。原生绑定测试在 Linux 6.18 或更高版本上使用 io_uring 和本机回环接口。[测试命令](agents/verification.md)
+
+原生绑定将 HTTP/2 输出复制到 urex 管理的缓冲区。请分别测量建立连接的成本和在已有连接上完成请求的成本。[基准测试与内存分配检查](docs/performance.md)
 
 [让 urex 处理程序支持 HTTP/2](docs/migration.md) · [开发指南](AGENTS.md)

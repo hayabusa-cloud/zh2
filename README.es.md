@@ -1,39 +1,91 @@
-# zh2
-
-HTTP/2 para clientes y servidores gestionados por un runtime urex, con un núcleo de protocolo de capacidad acotada en Go 1.27+.
-
 [English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
 
-El paquete raíz gestiona tramas, HPACK, streams, control de flujo y CONNECT. No realiza E/S ni importa el runtime. `code.hybscloud.com/zh2/urex` conecta el núcleo mediante un ByteStream y un Driver. TCP, TLS/ALPN, las tramas WebSocket y el enrutamiento de la aplicación conservan sus propios responsables.
+# zh2
 
-## Preparación
+`zh2` ofrece HTTP/2 a los clientes y servidores de urex. Un servicio puede devolver una línea con `ok` a `GET /healthz` y enviar solo las cabeceras cuando un balanceador lo comprueba con HEAD. Cada solicitud lleva un `StreamRef` para la respuesta, incluso cuando varias comparten una conexión TCP.
 
-Al compilar el enlace nativo de forma independiente, Go utiliza la versión publicada de `urex` que indica [go.mod](go.mod). Para desarrollar ambos módulos a la vez, utiliza un espacio de trabajo de Go.
-
-El núcleo y la integración nativa se compilan con las herramientas estándar de Go 1.27 o posterior. La integración nativa se ejecuta en Linux 6.18 o posterior y admite directamente HTTP/2 sin cifrar con conocimiento previo. TLS/ALPN necesita una integración de bytes cualificada por separado. HTTP/1 Upgrade y server push quedan fuera del alcance.
+El runtime de urex gestiona el transporte sobre io_uring. En Linux, `code.hybscloud.com/zh2/urex` conecta su `ByteStream` y su `Driver` a un núcleo portable de Go que procesa las tramas HTTP/2, HPACK y el control de flujo con memoria acotada por conexión. Los ejemplos usan TCP sin cifrar, las herramientas estándar de Go 1.27 o posterior y Linux 6.18 o posterior.
 
 ## Middleware urex
 
-Este servidor responde a cada solicitud con el estado HTTP 204. El ejemplo importa `code.hybscloud.com/urex` y `code.hybscloud.com/zh2` con sus nombres de paquete, y `code.hybscloud.com/zh2/urex` con el alias `h2urex`.
+Para confirmar que el servicio responde, basta con devolver `204 No Content` en un solo bloque de cabeceras. El argumento `true` de `SendHeaders` termina la respuesta con ese bloque.
 
 ```go
-response := []zh2.Header{{Name: ":status", Value: "204"}}
-binding, err := h2urex.New(h2urex.Options{
-	Residents: 32,
-	Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-			for _, field := range fields {
-				if field.Name == ":method" {
-					if _, err := s.SendHeaders(response, true); err != nil {
-						_ = s.Reset(zh2.ErrCodeInternalError)
-					}
-					return
-				}
+pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
+ping := func(s zh2.StreamRef) error {
+	_, err := s.SendHeaders(pingHeaders, true)
+	return err
+}
+```
+
+### Responder con 200 OK
+
+En `/healthz`, GET y HEAD devuelven el mismo estado `200` y el mismo tipo de contenido. GET envía además una línea con `ok` y un salto de línea al final. La respuesta a HEAD termina con las cabeceras.
+
+```go
+okHeaders := []zh2.Header{
+	{Name: ":status", Value: "200"},
+	{Name: "content-type", Value: "text/plain; charset=utf-8"},
+}
+body := []byte("ok\n")
+health := func(s zh2.StreamRef, headOnly bool) error {
+	if _, err := s.SendHeaders(okHeaders, headOnly); err != nil || headOnly {
+		return err
+	}
+	_, err := s.SendData(body, true)
+	return err
+}
+```
+
+### Configurar el servidor
+
+Defina `ping` y `health` en la misma función de configuración y seleccione la ruta en `OnHeaders`. Los campos finales de HTTP/2 también llegan a este callback. Al buscar `:method`, el manejador responde una sola vez por solicitud.
+
+```go
+notFound := []zh2.Header{{Name: ":status", Value: "404"}}
+methodNotAllowed := []zh2.Header{
+	{Name: ":status", Value: "405"},
+	{Name: "allow", Value: "GET, HEAD"},
+}
+server := zh2.Options{
+	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
+		var method, path string
+		for _, field := range fields {
+			switch field.Name {
+			case ":method":
+				method = field.Value
+			case ":path":
+				path = field.Value
 			}
-		},
-		OnComplete: func(ticket zh2.Ticket) { _ = ticket.Return() },
+		}
+		if method == "" {
+			return
+		}
+		var err error
+		switch {
+		case path != "/ping" && path != "/healthz":
+			_, err = s.SendHeaders(notFound, true)
+		case method != "GET" && method != "HEAD":
+			_, err = s.SendHeaders(methodNotAllowed, true)
+		case path == "/ping":
+			err = ping(s)
+		default:
+			err = health(s, method == "HEAD")
+		}
+		if err != nil {
+			_ = s.Reset(zh2.ErrCodeInternalError)
+		}
 	},
-})
+	OnComplete: func(t zh2.Ticket) { _ = t.Return() },
+}
+```
+
+Cada escritura admitida obtiene un ticket. `OnComplete` lo devuelve al terminar la escritura local. Una respuesta completa a `GET /healthz` usa dos tickets, uno para las cabeceras y otro para el cuerpo. Si no puede encolar una escritura, el servicio reinicia el stream afectado.
+
+Para ejecutar el manejador, importe `code.hybscloud.com/zh2` y `code.hybscloud.com/urex` con sus nombres de paquete y `code.hybscloud.com/zh2/urex` con el alias `h2urex`.
+
+```go
+binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: server})
 if err != nil {
 	panic(err)
 }
@@ -48,33 +100,113 @@ if err != nil {
 defer runtime.Shutdown()
 ```
 
-Tras `Start`, use `Listen` para aceptar conexiones o `Connect` para iniciarlas. Ejecute `Poll` en el mismo propietario.
+Una vez que `runtime.Start(ctx)` se complete, escuche con `runtime.Listen("tcp4", addr)` y llame a `runtime.Poll()` desde la misma goroutine. Con `addr` en `127.0.0.1:8080`, pruebe el servicio desde otro terminal.
 
-Construya con h2urex.New, Configure y Middleware antes de crear Runtime. Las conexiones entrantes usan el rol servidor; las salientes, el rol cliente. En `OnReady`, el cliente puede llamar a `Conn.Request` o guardar el resultado de `binding.Endpoint(core)` para llamar a `binding.Request` más tarde desde el mismo propietario. Filtrar notificaciones ordinarias de Handler no suprime la gestión obligatoria del ciclo de vida.
+```sh
+curl --http2-prior-knowledge -i http://127.0.0.1:8080/healthz
+```
 
-[Ejemplos de cliente y servidor](urex/example_test.go) · [Integración](docs/native.md) · [Contrato del núcleo](docs/core.md)
+La respuesta muestra `HTTP/2 200` y una línea con `ok`. Cambie `-i` por `-I` para enviar HEAD, o use `/ping` para ver el 204 sin cuerpo. [Ejemplos de cliente y servidor](urex/example_test.go)
 
-El servidor establece el túnel al admitir una respuesta CONNECT 2xx; el cliente necesita recibir una respuesta 2xx validada. Extended CONNECT requiere la configuración habilitadora del par, sin una espera adicional de SETTINGS ACK. Los protocolos superiores conservan su validación de apertura.
+### Comprobar el servidor desde un cliente urex
 
-Llame a `Conn.Drain(deadline)` antes de `Runtime.Shutdown` para un cierre ordenado. Se conserva el primer plazo distinto de cero que se pase a `Drain`. Si quedan tickets o préstamos de DATA y `Shutdown` devuelve `urex.ErrDrainTimeout`, devuélvalos y vuelva a llamar a `Shutdown` en el mismo runtime.
+El cliente puede comprobar ese mismo endpoint con `HEAD /healthz`. Asigne a `addr` la dirección del servidor, por ejemplo `127.0.0.1:8080`, e importe `context` y `strconv`. La comprobación abre una sola conexión. Al recibir la primera trama SETTINGS del servidor, `OnReady` envía la solicitud. La respuesta llega por `OnHeaders`. Un `103 Early Hints` deja la comprobación a la espera del estado final.
 
-El [ejemplo con dos solicitudes](docs/native.md#waiting-for-a-response) muestra cómo cada solicitante recibe su respuesta después de que se cierra su stream.
+```go
+request := []zh2.Header{
+	{Name: ":method", Value: "HEAD"},
+	{Name: ":scheme", Value: "http"},
+	{Name: ":authority", Value: addr},
+	{Name: ":path", Value: "/healthz"},
+}
+var (
+	status     int
+	requestErr error
+	ended      bool
+)
+client := zh2.Options{
+	OnReady: func(c *zh2.Conn) {
+		_, _, requestErr = c.Request(request, true)
+	},
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+		for _, field := range fields {
+			if field.Name != ":status" {
+				continue
+			}
+			if code, _ := strconv.Atoi(field.Value); code >= 200 {
+				status = code
+			}
+			return
+		}
+	},
+	OnReset: func(zh2.StreamRef, uint32) { ended = true },
+	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnComplete: func(t zh2.Ticket) {
+		result, _ := t.Observe()
+		requestErr = result.Err
+		_ = t.Return()
+	},
+}
+```
 
-## Modelo de uso
+Cree la integración del cliente con `h2urex.New(h2urex.Options{Residents: 1, Core: client})` y configure las opciones del runtime como en el servidor. El servidor puede rechazar la conexión TCP después de que `Connect` retorne y antes de que se ejecute `OnReady`. Como esta comprobación tiene su propio runtime, puede guardar la causa en un manejador de errores de urex.
 
-- NewConn(ServerRole/ClientRole, Options) reserva almacenamiento; Start activa la conexión explícitamente.
-- El cliente inicia Request; el servidor responde con StreamRef.SendHeaders/SendData.
-- La admisión copia la entrada completa y devuelve un Ticket. Un error no admite nada. Tras la admisión, observe el Ticket sin repetir el comando original y llame a Return cuando termine.
-- `Input(p, quantum)` devuelve el número de bytes consumidos de `p`. Con `ErrMore`, pase `p[n:]` en el siguiente turno. Con `ErrWouldBlock`, espere más bytes de entrada. Una trama HEADERS completa puede agotar la entrada y devolver `nil` aunque el bloque aún espere CONTINUATION.
-- Los campos y DATA se prestan durante el callback. DataChunk.Retain copia a almacenamiento separado. Devuelva cada DataLoan una vez, incluso después del cierre.
-- Output.Ready, Accept y Advance separan admisión, progreso y liberación. Written no demuestra recepción por la aplicación remota.
+```go
+var transportErr error
+var events urex.ServeMux
+events.OnError(func(_ context.Context, err error) {
+	if transportErr == nil {
+		transportErr = err
+	}
+})
+handler := binding.Middleware()(&events)
+```
 
-Un único propietario serializa las llamadas. Options.Check aplica controles tipados en admisión, entrega y reanudación de salida.
+Pase `handler` y las opciones configuradas a `urex.NewRuntime`. Una vez que `Start` tenga éxito, compruebe el error de `runtime.Connect("tcp4", addr)` y llame a `Poll` desde la misma goroutine. Fije un plazo para la comprobación, use una espera adaptativa cuando `Poll` devuelva `iox.ErrWouldBlock` y comunique cualquier error definitivo de `Poll`.
+
+Consulte primero `status`, incluso después de un reinicio del stream o del cierre de la conexión. El estado esperado es `200` para `/healthz` y `204` para `/ping`. Si `status` sigue a cero, termine la comprobación cuando haya un error de transporte (`transportErr`), un error definitivo de la solicitud (`requestErr`) o un reinicio o cierre (`ended`).
+
+Para reintentar una solicitud rechazada con `iox.ErrWouldBlock` mientras la conexión sigue operativa, guarde el endpoint que devuelve `binding.Endpoint(c)` en `OnReady` y llame a `binding.Request` en ese endpoint cuando vuelva a haber capacidad. Si varias solicitudes comparten la conexión, guarde el resultado de cada `StreamRef` por separado. [Dos solicitudes en una conexión](docs/native.md#waiting-for-a-response)
+
+## API del núcleo
+
+La integración ejecuta las operaciones del núcleo de forma secuencial desde la goroutine que controla la conexión. Al admitir una llamada, `Request`, `SendHeaders` y `SendData` copian la entrada y devuelven un ticket. Con `iox.ErrWouldBlock` puede reintentar cuando se libere capacidad. Una vez admitido el comando, siga su ticket hasta que termine. `Written` cuenta los bytes de DATA cuya escritura se ha confirmado localmente. La respuesta del servidor llega por separado.
+
+| Operación | API |
+|---|---|
+| Reservar memoria e iniciar una conexión de cliente o servidor | `NewConn`, `Start` |
+| Entregar bytes e indicar el fin de la entrada | `Input`, `InputEnd` |
+| Abrir una solicitud, enviar una respuesta o reiniciar un stream | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
+| Leer el resultado de una escritura local y liberar su posición | `Ticket.Observe`, `Ticket.Return` |
+| Entregar la salida al transporte e informar del progreso | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| Conservar DATA tras el callback y devolverlo después | `DataChunk.Retain`, `DataLoan.Return` |
+| Drenar, abortar o reutilizar una conexión | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
+| Comprobar la admisión, la entrega y la reanudación de la salida de un stream | `Options.Check` |
+
+El paquete raíz también ofrece funciones para tramas, cargas útiles, SETTINGS y HPACK. En la integración nativa, `Configure` selecciona el proveedor del flujo de bytes y la política de transporte. La conexión sigue procesando E/S aunque el manejador filtre las notificaciones ordinarias. [Guía de la integración nativa](docs/native.md)
+
+## Entrada, salida y retención de datos
+
+`Input(p, quantum)` devuelve el número de bytes consumidos. Con `iox.ErrMore`, pase `p[n:]` en el siguiente turno. Con `iox.ErrWouldBlock`, espere más bytes de entrada. Si los datos suministrados terminan justo al final de una trama HEADERS, `Input` puede devolver `nil` mientras el bloque de cabeceras aún espera una trama CONTINUATION.
+
+Las cabeceras y los bytes de DATA se prestan durante sus respectivos callbacks. Copie las cabeceras que vaya a usar después. `DataChunk.Retain` copia DATA en memoria separada y deja libre el búfer de entrada para las tramas de control. Devuelva cada préstamo una sola vez, incluso después de un reinicio del stream o del cierre de la conexión.
+
+Si gestiona la salida directamente, compruebe `Output.Ready` justo antes de enviar los bytes al transporte. Llame a `Accept` cuando el transporte los admita y a `Advance(n, err)` cuando los libere. Si una nueva configuración SETTINGS bloquea una trama DATA antes del envío, `Discard` deja paso a las tramas de control y mantiene el comando DATA en la cola. [Contrato de ejecución del núcleo](docs/core.md)
+
+## CONNECT y cierre
+
+La integración nativa inicia HTTP/2 sin cifrar directamente con el prefacio de conexión, en modo de conocimiento previo. HTTPS requiere una integración TLS separada que negocie `h2` mediante ALPN. HTTP/1 Upgrade y el envío push del servidor quedan fuera de este perfil. La aplicación decide cómo encaminar las solicitudes.
+
+Tanto CONNECT ordinario como Extended CONNECT de RFC 8441 permiten abrir túneles. Active `EnableConnect` en el servidor para anunciar Extended CONNECT. El cliente puede usarlo en cuanto reciba ese ajuste. En el servidor, el túnel se abre cuando el núcleo admite las cabeceras de la respuesta 2xx para su envío. En el cliente, se abre al recibirlas y validarlas. `StreamRef.Tunnel` indica ese estado. Los protocolos superiores, como WebSocket, comprueban su propio handshake.
+
+Para cerrar la conexión de forma ordenada, llame a `Conn.Drain(deadline)` mientras el transporte aún pueda escribir y siga ejecutando `Poll` hasta que terminen los streams admitidos. Durante el cierre dejan de admitirse solicitudes nuevas y se conserva el primer plazo distinto de cero. Si `Runtime.Shutdown` devuelve `urex.ErrDrainTimeout` y quedan tickets o préstamos de DATA, devuélvalos y vuelva a llamar a `Shutdown` en el mismo runtime.
 
 ## Verificación y rendimiento
 
-Ejecute `go test -count=1 .` para probar el núcleo portable. Las pruebas nativas usan io_uring y la interfaz de loopback en Linux 6.18 o posterior. [Comandos de prueba](agents/verification.md).
+Al compilar por separado, Go usa la versión publicada de `urex` que indica el manifiesto del módulo. Para desarrollar los dos módulos juntos puede usar un espacio de trabajo de Go. [Dependencias del módulo](go.mod)
 
-La integración nativa copia la salida HTTP/2 en búferes de urex. Mida por separado la creación de la conexión y los intercambios que realiza una vez inicializada. [Benchmarks y comprobación de asignaciones de memoria](docs/performance.md).
+Ejecute `go test -count=1 .` para probar el núcleo portable. Las pruebas nativas usan io_uring y la interfaz de loopback en Linux 6.18 o posterior. [Comandos de prueba](agents/verification.md)
 
-[Adaptar un manejador de urex a HTTP/2](docs/migration.md) · [Guía para colaboradores](AGENTS.md)
+La integración nativa copia la salida HTTP/2 en búferes de urex. Mida por separado el coste de abrir una conexión y el de intercambiar solicitudes en una conexión que ya está abierta. [Benchmarks y comprobación de asignaciones de memoria](docs/performance.md)
+
+[Adaptar un manejador de urex a HTTP/2](docs/migration.md) · [Guía de contribución](AGENTS.md)

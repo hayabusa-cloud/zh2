@@ -1,39 +1,91 @@
-# zh2
-
-urex ランタイムが管理するクライアントとサーバー向けの HTTP/2 ライブラリです。Go 1.27 以降で動作し、プロトコルコアは使用する容量をあらかじめ確保します。
-
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
-ルートパッケージはフレーム、HPACK、ストリーム、フロー制御、CONNECT を担当し、I/O を実行せずランタイムもインポートしません。`code.hybscloud.com/zh2/urex` は一つの ByteStream と Driver でコアを urex に接続します。TCP、TLS/ALPN、WebSocket フレーム、アプリケーションのルーティングは各層が担当します。
+# zh2
 
-## 環境とセットアップ
+`zh2` は urex のクライアントとサーバーで HTTP/2 を扱うための Go パッケージです。たとえば `GET /healthz` には `ok` の 1 行を、ロードバランサーからの HEAD にはヘッダーだけを返せます。複数のリクエストがひとつの TCP 接続を共有していても、それぞれの `StreamRef` を使って応答を返せます。
 
-ネイティブバインディングを単独でビルドする場合は、[go.mod](go.mod) で指定された `urex` の公開リリースを使用します。両方のモジュールを同時に開発する場合は、Go ワークスペースを利用できます。
-
-コアとネイティブバインディングは、どちらも Go 1.27 以降の標準ツールチェーンでビルドできます。ネイティブバインディングは Linux 6.18 以降で動作し、平文 HTTP/2 の prior knowledge を直接サポートします。TLS/ALPN は別途適合するバイトストリームバインディングが必要です。HTTP/1 Upgrade とサーバープッシュは対象外です。
+io_uring を使った通信は urex ランタイムが管理します。Linux では `code.hybscloud.com/zh2/urex` が urex の `ByteStream` と `Driver` を Go のポータブルなコアに接続します。コアは接続ごとに確保した領域で HTTP/2 のフレーム、HPACK、フロー制御を扱います。以下の例は標準の Go 1.27 以降と Linux 6.18 以降で動作し、平文 TCP を使います。
 
 ## urex ミドルウェア
 
-このサーバーは各リクエストに HTTP ステータス 204 を返します。`code.hybscloud.com/urex` と `code.hybscloud.com/zh2` はパッケージ名のまま、`code.hybscloud.com/zh2/urex` は別名 `h2urex` でインポートします。
+サービスから応答があることだけを確かめるなら、ヘッダーブロックひとつで `204 No Content` を返せます。`SendHeaders` の最後の引数を `true` にすると、そのヘッダーで応答が完結します。
 
 ```go
-response := []zh2.Header{{Name: ":status", Value: "204"}}
-binding, err := h2urex.New(h2urex.Options{
-	Residents: 32,
-	Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-			for _, field := range fields {
-				if field.Name == ":method" {
-					if _, err := s.SendHeaders(response, true); err != nil {
-						_ = s.Reset(zh2.ErrCodeInternalError)
-					}
-					return
-				}
+pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
+ping := func(s zh2.StreamRef) error {
+	_, err := s.SendHeaders(pingHeaders, true)
+	return err
+}
+```
+
+### 200 OK を返す
+
+`/healthz` は GET と HEAD に同じステータス `200` とコンテンツタイプを返します。GET では本文に `ok` と改行を送り、HEAD ではヘッダーを送った時点で応答を終えます。
+
+```go
+okHeaders := []zh2.Header{
+	{Name: ":status", Value: "200"},
+	{Name: "content-type", Value: "text/plain; charset=utf-8"},
+}
+body := []byte("ok\n")
+health := func(s zh2.StreamRef, headOnly bool) error {
+	if _, err := s.SendHeaders(okHeaders, headOnly); err != nil || headOnly {
+		return err
+	}
+	_, err := s.SendData(body, true)
+	return err
+}
+```
+
+### サーバーの設定
+
+同じセットアップ関数の中で `ping` と `health` を定義し、`OnHeaders` でリクエストを振り分けます。HTTP/2 のトレーラーもこのコールバックに届くため、`:method` があるときだけ応答します。
+
+```go
+notFound := []zh2.Header{{Name: ":status", Value: "404"}}
+methodNotAllowed := []zh2.Header{
+	{Name: ":status", Value: "405"},
+	{Name: "allow", Value: "GET, HEAD"},
+}
+server := zh2.Options{
+	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
+		var method, path string
+		for _, field := range fields {
+			switch field.Name {
+			case ":method":
+				method = field.Value
+			case ":path":
+				path = field.Value
 			}
-		},
-		OnComplete: func(ticket zh2.Ticket) { _ = ticket.Return() },
+		}
+		if method == "" {
+			return
+		}
+		var err error
+		switch {
+		case path != "/ping" && path != "/healthz":
+			_, err = s.SendHeaders(notFound, true)
+		case method != "GET" && method != "HEAD":
+			_, err = s.SendHeaders(methodNotAllowed, true)
+		case path == "/ping":
+			err = ping(s)
+		default:
+			err = health(s, method == "HEAD")
+		}
+		if err != nil {
+			_ = s.Reset(zh2.ErrCodeInternalError)
+		}
 	},
-})
+	OnComplete: func(t zh2.Ticket) { _ = t.Return() },
+}
+```
+
+受理された書き込みにはそれぞれチケットが発行されます。ローカルの書き込みが終わると `OnComplete` がチケットを返却し、その枠を再利用できます。`GET /healthz` の応答にはヘッダーと本文で 1 枚ずつ使います。書き込みをキューに追加できなければ、このサービスは該当するストリームをリセットします。
+
+ハンドラーを組み込むには、`code.hybscloud.com/zh2` と `code.hybscloud.com/urex` をそれぞれのパッケージ名で、`code.hybscloud.com/zh2/urex` を `h2urex` という別名でインポートします。
+
+```go
+binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: server})
 if err != nil {
 	panic(err)
 }
@@ -48,33 +100,113 @@ if err != nil {
 defer runtime.Shutdown()
 ```
 
-`Start` 後、着信接続を受け付けるには `Listen`、接続を開始するには `Connect` を呼びます。同じ実行主体から `Poll` を呼んでください。
+`runtime.Start(ctx)` に成功したら `runtime.Listen("tcp4", addr)` で待ち受け、同じ goroutine から繰り返し `runtime.Poll()` を呼びます。`addr` を `127.0.0.1:8080` に設定して、別の端末からサービスにアクセスしてみてください。
 
-`h2urex.New`、`binding.Configure`、`binding.Middleware` の順に構成してから Runtime を作成します。受信接続はサーバー、送信接続はクライアントです。クライアントは `OnReady` 内で `Conn.Request` を呼ぶか、`binding.Endpoint(core)` で取得したエンドポイントを保存し、後で同じ実行主体から `binding.Request` を呼べます。通常の Handler 通知を抑制しても、必須のライフサイクル管理は維持されます。
+```sh
+curl --http2-prior-knowledge -i http://127.0.0.1:8080/healthz
+```
 
-[クライアントとサーバーの例](urex/example_test.go) · [バインディング](docs/native.md) · [コア契約](docs/core.md)
+`HTTP/2 200` と、本文に `ok` の 1 行が表示されます。`-i` を `-I` に替えると HEAD を送り、パスを `/ping` に替えると本文のない 204 が返ります。[クライアントとサーバーの例](urex/example_test.go)
 
-サーバーでは CONNECT の 2xx 応答の受理、クライアントでは検証済みの 2xx 応答の受信がトンネル開始条件です。Extended CONNECT は相手の有効化設定を待ちますが、追加の SETTINGS ACK 待ちはありません。上位プロトコルのハンドシェイク検証は上位層に残ります。
+### urex クライアントからサーバーを確認する
 
-正常終了するには、`Runtime.Shutdown` より先に `Conn.Drain(deadline)` を呼びます。`Drain` に渡した最初のゼロ値以外の期限が適用されます。未返却のチケットや DATA の貸し出しがあり、`Shutdown` が `urex.ErrDrainTimeout` を返した場合は、それらを返却してから同じランタイムで `Shutdown` を再試行してください。
+今度はクライアントから `HEAD /healthz` でこのエンドポイントを確認します。`addr` にサーバーのアドレス（例 `127.0.0.1:8080`）を設定し、`context` と `strconv` をインポートします。このチェックには 1 本の接続を使います。サーバーから最初の SETTINGS フレームが届くと `OnReady` がリクエストを発行し、応答は `OnHeaders` に届きます。`103 Early Hints` を受け取ったときは最終ステータスを待ちます。
 
-[2 件のリクエストを扱う例](docs/native.md#waiting-for-a-response)では、各ストリームが閉じた後に呼び出し元が対応する応答を受け取る方法を示します。
+```go
+request := []zh2.Header{
+	{Name: ":method", Value: "HEAD"},
+	{Name: ":scheme", Value: "http"},
+	{Name: ":authority", Value: addr},
+	{Name: ":path", Value: "/healthz"},
+}
+var (
+	status     int
+	requestErr error
+	ended      bool
+)
+client := zh2.Options{
+	OnReady: func(c *zh2.Conn) {
+		_, _, requestErr = c.Request(request, true)
+	},
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+		for _, field := range fields {
+			if field.Name != ":status" {
+				continue
+			}
+			if code, _ := strconv.Atoi(field.Value); code >= 200 {
+				status = code
+			}
+			return
+		}
+	},
+	OnReset: func(zh2.StreamRef, uint32) { ended = true },
+	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnComplete: func(t zh2.Ticket) {
+		result, _ := t.Observe()
+		requestErr = result.Err
+		_ = t.Return()
+	},
+}
+```
 
-## 使用モデル
+`h2urex.New(h2urex.Options{Residents: 1, Core: client})` でクライアントのバインディングを作り、サーバーの例と同じ手順でランタイムのオプションを設定します。`Connect` が戻った後、`OnReady` が呼ばれる前に TCP 接続が拒否されることもあります。このチェックには専用のランタイムを使うので、urex のエラーハンドラーでその原因を記録できます。
 
-- `NewConn(ServerRole/ClientRole, Options)` で容量を確保し、Start で明示的に開始します。
-- クライアントは Request、サーバーは StreamRef.SendHeaders/SendData を使います。
-- コマンド受理時に入力全体をコピーし Ticket を返します。エラー時には何も受理しません。受理後は元のコマンドを再送せず、Ticket を観測して完了後に Return します。
-- `Input(p, quantum)` は `p` の先頭から消費したバイト数 `n` を返します。`ErrMore` の場合は次の処理で `p[n:]` を渡し、`ErrWouldBlock` の場合は次の入力を待ちます。完全な HEADERS フレームで入力を使い切ると、フィールドブロックが CONTINUATION 待ちでも `nil` を返します。
-- ヘッダーと DATA はコールバック中だけ借用できます。DataChunk.Retain は独立した領域にコピーします。接続終了後も DataLoan.Return を一度だけ行います。
-- Output.Ready、Accept、Advance はホストへの受理、正確な進捗、解放を区別します。Written は相手のアプリケーションによる受信を証明しません。
+```go
+var transportErr error
+var events urex.ServeMux
+events.OnError(func(_ context.Context, err error) {
+	if transportErr == nil {
+		transportErr = err
+	}
+})
+handler := binding.Middleware()(&events)
+```
 
-同じ所有者がすべての呼び出しを直列化します。Options.Check はコマンド受理、入力配送、出力再開の実際の境界で型付きの検査を行います。
+`handler` と設定済みのオプションを `urex.NewRuntime` に渡します。`Start` が成功したら、`runtime.Connect("tcp4", addr)` の戻り値でエラーを確認し、同じ goroutine で `Poll` を呼びます。チェックには期限を設け、`Poll` が `iox.ErrWouldBlock` を返したらバックオフし、処理を続行できないエラーは呼び出し元に返します。
+
+ストリームのリセット後や接続の終了後も、まず `status` を確認します。期待する値は `/healthz` なら `200`、`/ping` なら `204` です。`status` がゼロの間は、トランスポートのエラー（`transportErr`）、再試行できないリクエストエラー（`requestErr`）、ストリームのリセットや接続終了（`ended`）のいずれかでチェックを終了します。
+
+接続が有効な間に `iox.ErrWouldBlock` で拒否されたリクエストを再試行するには、`OnReady` で `binding.Endpoint(c)` から取得したエンドポイントを保存し、空きができたらそのエンドポイントで `binding.Request` を呼びます。1 本の接続で複数のリクエストを扱う場合は、`StreamRef` ごとに結果を保存します。[1 本の接続で 2 件のリクエストを扱う例](docs/native.md#waiting-for-a-response)
+
+## コア API
+
+バインディングは、接続を担当する goroutine からコアを順に呼び出します。`Request`、`SendHeaders`、`SendData` は、コマンドを受理すると入力をコピーしてチケットを返します。`iox.ErrWouldBlock` の場合は空きができてから再試行できます。受理されたコマンドはチケットで完了まで追跡します。`Written` はローカルで書き込みを確認できた DATA のバイト数です。対向側の応答は受信コールバックに届きます。
+
+| 操作 | API |
+|---|---|
+| クライアントまたはサーバーの接続用領域を確保して起動する | `NewConn`, `Start` |
+| 入力バイトを渡し、入力の終了を通知する | `Input`, `InputEnd` |
+| リクエストを開始する、応答する、ストリームをリセットする | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
+| ローカルの書き込み結果を読み、使用枠を解放する | `Ticket.Observe`, `Ticket.Return` |
+| 出力をトランスポートに渡し、進捗を報告する | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| コールバック後も DATA を保持し、使用後に返却する | `DataChunk.Retain`, `DataLoan.Return` |
+| 接続をドレイン、中止、再利用する | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
+| ストリームの受理時、データの配信時、出力の再開時に検査する | `Options.Check` |
+
+ルートパッケージには、フレーム、ペイロード、SETTINGS、HPACK を扱う関数もあります。ネイティブバインディングでは `Configure` がバイトストリームのプロバイダーとトランスポートポリシーを選択します。アプリケーションのハンドラーが通常の通知をフィルターしても、接続の I/O は継続します。[ネイティブバインディングのガイド](docs/native.md)
+
+## 入出力とデータの保持
+
+`Input(p, quantum)` は消費したバイト数を返します。`iox.ErrMore` なら次の処理で `p[n:]` を渡し、`iox.ErrWouldBlock` なら次の入力を待ちます。渡したバイト列が HEADERS フレームの末尾でちょうど尽きた場合、ヘッダーブロックが CONTINUATION 待ちでも `Input` は `nil` を返すことがあります。
+
+ヘッダーフィールドと DATA は、それぞれのコールバックの実行中だけ借用できます。後で必要なヘッダーはコピーしてください。`DataChunk.Retain` は DATA を別の領域にコピーするため、トランスポートの入力バッファは制御フレームの受信に使えます。借用した DATA は、ストリームのリセット後や接続の終了後も必ず一度だけ返却します。
+
+出力を直接扱う場合は、トランスポートに渡す直前に `Output.Ready` を確認します。トランスポートが受理したら `Accept`、そのバイト列を解放したら `Advance(n, err)` を呼びます。新しい SETTINGS により未送信の DATA フレームを送れなくなった場合は、`Discard` で出力を制御フレームに譲れます。DATA コマンドはキューに残ります。[コアの実行契約](docs/core.md)
+
+## CONNECT とシャットダウン
+
+ネイティブバインディングは平文 TCP で HTTP/2 の接続プリフェイスから通信を始めます（prior knowledge）。HTTPS を使うには、ALPN で `h2` をネゴシエートする TLS バイトストリーム用のバインディングが別途必要です。HTTP/1 Upgrade とサーバープッシュは対象外です。リクエストのルーティングはアプリケーションが担当します。
+
+通常の CONNECT と RFC 8441 の拡張 CONNECT は、どちらもトンネルを開きます。サーバーは `EnableConnect` で拡張 CONNECT への対応を通知します。クライアントはその設定を受信した時点で利用できます。サーバー側ではコアが 2xx 応答ヘッダーの送信を受理すると、クライアント側ではそれを受信して検証するとトンネルが開きます。状態は `StreamRef.Tunnel` で確認できます。WebSocket などの上位プロトコルはそれぞれのハンドシェイクを検証します。
+
+正常に終了するには、トランスポートがまだ書き込み可能なうちに `Conn.Drain(deadline)` を呼び、受理済みのストリームが完了するまでポーリングを続けます。ドレイン中は新しいリクエストの受付を止め、最初に指定したゼロ値以外の期限を使います。未返却のチケットや DATA があり、`Runtime.Shutdown` が `urex.ErrDrainTimeout` を返した場合は、それらを返却してから同じランタイムで `Shutdown` を再試行してください。
 
 ## 検証と性能
 
-ポータブルなコアのテストには `go test -count=1 .` を使います。ネイティブテストは Linux 6.18 以降で io_uring とループバックを使って実行します。[テストコマンド](agents/verification.md)。
+単独でビルドすると、モジュールのマニフェストで指定された `urex` の公開リリースが使われます。両モジュールを同時に開発する場合は Go ワークスペースを利用できます。[モジュールの依存関係](go.mod)
 
-ネイティブバインディングは HTTP/2 の出力を urex が所有するバッファにコピーします。接続の初期化と、初期化済みの接続での送受信は個別に計測してください。[ベンチマークとメモリ割り当ての確認](docs/performance.md)。
+ポータブルなコアのテストには `go test -count=1 .` を使います。ネイティブテストは Linux 6.18 以降で io_uring とループバックを使って実行します。[テストコマンド](agents/verification.md)
+
+ネイティブバインディングは HTTP/2 の出力を urex が管理するバッファにコピーします。接続を開くコストと、確立済みの接続での送受信のコストは分けて測定してください。[ベンチマークとメモリ割り当ての確認](docs/performance.md)
 
 [urex ハンドラーを HTTP/2 に対応させる](docs/migration.md) · [開発ガイド](AGENTS.md)

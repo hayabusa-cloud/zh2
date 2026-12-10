@@ -48,15 +48,16 @@ func ExampleBinding_client() {
 		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"},
 		{Name: ":authority", Value: "example.test"}, {Name: ":path", Value: "/"},
 	}
-	_, err := h2urex.New(h2urex.Options{Residents: 4, Core: zh2.Options{
+	var opening struct {
+		stream zh2.StreamRef
+		err    error
+	}
+	_, err := h2urex.New(h2urex.Options{Residents: 1, Core: zh2.Options{
 		OnReady: func(c *zh2.Conn) {
 			if c.Role() != zh2.ClientRole {
 				return
 			}
-			_, _, err := c.Request(request, true)
-			if err != nil {
-				c.Abort(err)
-			}
+			opening.stream, _, opening.err = c.Request(request, true)
 		},
 		OnData: func(s zh2.StreamRef, data zh2.DataChunk, end bool) {
 			// Consume data.Bytes() here, or Retain and later Return its loan.
@@ -66,6 +67,7 @@ func ExampleBinding_client() {
 	if err != nil {
 		panic(err)
 	}
-	// Configure and mount as in the server example. Start the Runtime, Connect
-	// to the chosen peer, and Poll. Transport connection precedes core OnReady.
+	// Configure and mount as in the server example. Start the runtime, connect
+	// to one peer, and poll. After OnReady, the owner can read opening.stream
+	// for an admitted GET or opening.err for a refused attempt.
 }
