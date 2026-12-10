@@ -126,6 +126,59 @@ func TestNativeOutputEndSettlesCommands(t *testing.T) {
 	}
 }
 
+func TestNativePeerDrainAfterOutputEnd(t *testing.T) {
+	var stream zh2.StreamRef
+	var closeCause error
+	var resets, closes int
+	rt, binding := nativeWith(t, h2urex.Options{Residents: 1, DrainTimeout: time.Second, Core: zh2.Options{
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+		OnReset: func(s zh2.StreamRef, code uint32) {
+			resets++
+			if s != stream || code != zh2.ErrCodeCancel {
+				t.Errorf("reset stream %d with code %d", s.ID(), code)
+			}
+		},
+		OnClose: func(_ *zh2.Conn, err error) {
+			closes++
+			closeCause = err
+		},
+	}}, nil)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return stream.Valid() })
+	core := stream.Connection()
+	endpoint, ok := binding.Endpoint(core)
+	if !ok {
+		t.Fatal("missing endpoint")
+	}
+	opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := opts.Stream.End(endpoint, urex.Output); err != nil {
+		t.Fatal(err)
+	}
+	trailing := pollPeer(t, rt, func() (int64, error) { return io.Copy(io.Discard, peer) })
+	if trailing != 0 || core.Closed() {
+		t.Fatalf("local FIN: trailing bytes=%d closed=%t", trailing, core.Closed())
+	}
+
+	peerInput(t, peer, zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(0, zh2.ErrCodeNoError))
+	poll(t, rt, func() bool { return core.Draining() || core.Closed() })
+	if core.Closed() || core.Drained() || !stream.Valid() {
+		t.Fatal("peer GOAWAY retired an outstanding request")
+	}
+	peerInput(t, peer, zh2.FrameRSTStream, 0, stream.ID(), zh2.EncodeRSTStream(zh2.ErrCodeCancel))
+	poll(t, rt, func() bool { return closes != 0 })
+	if resets != 1 || closes != 1 || closeCause != nil || !core.Retired() {
+		t.Fatalf("after last stream: resets=%d closes=%d cause=%v retired=%t", resets, closes, closeCause, core.Retired())
+	}
+}
+
 func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

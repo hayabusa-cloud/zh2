@@ -84,13 +84,14 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 				b.write(c)
 			}
 			if c.input.size == 0 || c.core.Err() != nil {
-				if c.core.Drained() && !c.drainEndRequested && !c.outputEnd {
+				drained := c.core.Drained()
+				if drained && !c.drainEndRequested && !c.outputEnd {
 					if err := b.stream.End(c.endpoint, urex.Output); err == nil {
 						c.drainEndRequested = true
 					}
 				}
-				// An independent output end leaves the peer's input open.
-				if c.outputEnd && (c.drainEndRequested || c.core.Err() != nil) {
+				// A peer drain can finish after transport output has already ended.
+				if c.outputEnd && (drained || c.drainEndRequested || c.core.Err() != nil) {
 					c.core.Abort(nil)
 				}
 			}
