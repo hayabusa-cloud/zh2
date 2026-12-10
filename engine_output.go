@@ -60,6 +60,7 @@ func (o Output) Bytes() []byte {
 // A stream reset or connection failure reports its error for withdrawn output
 // before the resume guard runs. A started field block retains its obligation
 // through the final CONTINUATION while the connection can write.
+// After peer END_STREAM, an unaccepted stream WINDOW_UPDATE reports [ErrStreamClosed].
 func (o Output) Ready() (bool, error) {
 	x := o.lookup()
 	if x == nil {
@@ -69,8 +70,8 @@ func (o Output) Ready() (bool, error) {
 	if c.Closed() || c.outputEnded {
 		return false, c.outputError(x.command)
 	}
-	if x.withdrawn {
-		return false, c.withdrawalError(x)
+	if withdrawn, err := c.withdrawal(x); withdrawn {
+		return false, err
 	}
 	if x.kind == outCommand {
 		cmd := &c.commands[x.command]
@@ -165,11 +166,20 @@ func (c *Conn) missingOutput() error {
 	return err
 }
 
-func (c *Conn) withdrawalError(x *outputState) error {
-	if x.kind != outCommand || c.streams[x.stream].reset {
-		return ErrStreamReset
+func (c *Conn) withdrawal(x *outputState) (bool, error) {
+	if x.withdrawn {
+		if x.kind != outCommand || c.streams[x.stream].reset {
+			return true, ErrStreamReset
+		}
+		return true, c.commands[x.command].err // nil for an opening parked by SETTINGS
 	}
-	return c.commands[x.command].err // nil for an opening parked by SETTINGS
+	if x.kind == outStreamCredit && !x.accepted && !c.streams[x.stream].stream.canRecvData() {
+		if c.err != nil {
+			return true, c.err
+		}
+		return true, ErrStreamClosed
+	}
+	return false, nil
 }
 
 // Accept records host admission after a successful Ready check. It charges
@@ -183,8 +193,8 @@ func (o Output) Accept() error {
 	if !x.accepted && o.conn.outputEnded {
 		return o.conn.outputError(x.command)
 	}
-	if x.withdrawn {
-		if err := o.conn.withdrawalError(x); err != nil {
+	if withdrawn, err := o.conn.withdrawal(x); withdrawn {
+		if err != nil {
 			return err
 		}
 		return iox.ErrWouldBlock

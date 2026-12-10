@@ -13,6 +13,123 @@ import (
 	"code.hybscloud.com/zh2"
 )
 
+func TestStreamCreditAtPeerEnd(t *testing.T) {
+	request := []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/upload"}}
+	data := wire(zh2.FrameData, zh2.FlagEndStream, 1, []byte("bc"))
+	trailers := fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, []zh2.Header{{Name: "x-end", Value: "yes"}})
+	peerError := zh2.GoAwayError(zh2.ErrCodeInternalError)
+	goaway := wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(0, zh2.ErrCodeInternalError))
+	status := []zh2.Header{{Name: ":status", Value: "204"}}
+	for _, tc := range []struct {
+		name                 string
+		end                  []byte
+		accepted, replyEarly bool
+		confirmed            int
+		finalCredit          uint32
+		cause                error
+	}{
+		{name: "private before final DATA", end: data, replyEarly: true, finalCredit: 2},
+		{name: "accepted before final DATA", end: data, accepted: true, replyEarly: true, finalCredit: 2},
+		{name: "private before trailers", end: trailers},
+		{name: "partly written before trailers", end: trailers, accepted: true, confirmed: 1},
+		{name: "private before error GOAWAY", end: goaway, cause: peerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream zh2.StreamRef
+			c := rawServer(t, zh2.Options{Streams: 1, OnComplete: returning(t),
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+			})
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, request)); err != nil {
+				t.Fatal(err)
+			}
+			respond := func() {
+				t.Helper()
+				if _, err := stream.SendHeaders(status, true); err != nil {
+					t.Fatal(err)
+				}
+				if frames := outputs(t, c); len(frames) != 1 || frames[0].Type != zh2.FrameHeaders || !frames[0].HasFlag(zh2.FlagEndStream) {
+					t.Fatalf("response frames: %v", frames)
+				}
+			}
+			if tc.replyEarly {
+				respond()
+			}
+			if err := input(t, c, wire(zh2.FrameData, 0, 1, []byte("a"))); err != nil {
+				t.Fatal(err)
+			}
+			update := func(id, increment uint32) zh2.Output {
+				t.Helper()
+				o, err := c.NextOutput()
+				want := wire(zh2.FrameWindowUpdate, 0, id, zh2.EncodeWindowUpdate(increment))
+				if err != nil || !slices.Equal(o.Bytes(), want) {
+					t.Fatalf("expected WINDOW_UPDATE(%d, %d), got %x, %v", id, increment, o.Bytes(), err)
+				}
+				return o
+			}
+			connCredit := update(0, 1)
+			if err := connCredit.Advance(len(connCredit.Bytes()), nil); err != nil {
+				t.Fatal(err)
+			}
+			held := update(1, 1)
+			if tc.accepted {
+				if err := held.Accept(); err != nil {
+					t.Fatal(err)
+				}
+				if err := held.Advance(tc.confirmed, nil); err != iox.ErrWouldBlock {
+					t.Fatalf("confirmed prefix %d: %v", tc.confirmed, err)
+				}
+			}
+			suffix := slices.Clone(held.Bytes())
+			if err := input(t, c, tc.end); err != tc.cause {
+				t.Fatalf("peer end: got %v, want %v", err, tc.cause)
+			}
+			if !slices.Equal(held.Bytes(), suffix) {
+				t.Fatal("peer end changed the borrowed bytes")
+			}
+			ready, err := held.Ready()
+			if tc.accepted {
+				if !ready || err != nil || held.Discard() != zh2.ErrInvalidTransition {
+					t.Fatalf("accepted credit after peer end: ready=%t err=%v", ready, err)
+				}
+				if err := held.Advance(len(suffix), nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				want := tc.cause
+				if want == nil {
+					want = zh2.ErrStreamClosed
+				}
+				if acceptErr := held.Accept(); ready || err != want || acceptErr != want {
+					t.Fatalf("private credit after peer end: ready=%t err=%v accept=%v, want %v", ready, err, acceptErr, want)
+				}
+				if err := held.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cause != nil {
+				frames := outputs(t, c)
+				if len(frames) != 1 || frames[0].Type != zh2.FrameGoAway || c.Err() != tc.cause {
+					t.Fatalf("terminal output: %v, cause=%v", frames, c.Err())
+				}
+				return
+			}
+			if tc.finalCredit != 0 {
+				remaining := update(0, tc.finalCredit)
+				if err := remaining.Advance(len(remaining.Bytes()), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.replyEarly {
+				respond()
+			}
+			if _, err := c.NextOutput(); stream.Valid() || c.Closed() || err != iox.ErrWouldBlock {
+				t.Fatalf("after settlement: stream live=%t closed=%t next output=%v", stream.Valid(), c.Closed(), err)
+			}
+		})
+	}
+}
+
 // The receiver holds a large DATA loan until its chosen request delivers two
 // bytes. Two separate one-byte loans let it advertise earlier credit together
 // or in installments. An optional response marks the end of those returns.
