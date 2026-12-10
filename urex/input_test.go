@@ -93,15 +93,22 @@ func TestNativeInputResumeCheck(t *testing.T) {
 }
 
 func TestNativeInputAfterWriteCallback(t *testing.T) {
+	t.Run("policy-refusal", func(t *testing.T) { testInputAfterWriteCallback(t, false) })
+	t.Run("clean-close", func(t *testing.T) { testInputAfterWriteCallback(t, true) })
+}
+
+func testInputAfterWriteCallback(t *testing.T, closeInCallback bool) {
 	refusal := errors.New("write completion closed request admission")
 	policy := oneOutputRecord(t)
-	var received, atCompletion int
+	var core *zh2.Conn
+	var received, atCompletion, resumeChecks int
 	var closed bool
 	var cause error
 	rt, _ := nativeWith(t, h2urex.Options{
 		Residents: 1, Quantum: 1, Policy: policy,
 		Check: func(e urex.Endpoint, f urex.Frontier) error {
 			if atCompletion > 0 && f == urex.ResumeFrontier {
+				resumeChecks++
 				return refusal
 			}
 			return policy.Check(e, f)
@@ -110,6 +117,7 @@ func TestNativeInputAfterWriteCallback(t *testing.T) {
 			OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
 				received++
 				if s.ID() == 3 {
+					core = s.Connection()
 					if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, true); err != nil {
 						t.Fatal(err)
 					}
@@ -120,6 +128,9 @@ func TestNativeInputAfterWriteCallback(t *testing.T) {
 					t.Fatal(err)
 				}
 				atCompletion = received
+				if closeInCallback {
+					core.Abort(nil)
+				}
 			},
 			OnClose: func(_ *zh2.Conn, err error) { closed, cause = true, err },
 		},
@@ -134,8 +145,15 @@ func TestNativeInputAfterWriteCallback(t *testing.T) {
 	const count = 32
 	peerRequests(t, peer, 3, 2*count-1)
 	poll(t, rt, func() bool { return closed })
-	if atCompletion < 2 || atCompletion >= count || received != atCompletion || cause != refusal {
-		t.Fatalf("requests at completion %d, at close %d, cause %v", atCompletion, received, cause)
+	if atCompletion < 2 || atCompletion >= count || received != atCompletion {
+		t.Fatalf("requests at completion %d, at close %d, sent %d", atCompletion, received, count)
+	}
+	wantChecks, wantCause := 1, refusal
+	if closeInCallback {
+		wantChecks, wantCause = 0, nil
+	}
+	if resumeChecks != wantChecks || cause != wantCause {
+		t.Fatalf("resume checks %d, close cause %v; want %d, %v", resumeChecks, cause, wantChecks, wantCause)
 	}
 }
 

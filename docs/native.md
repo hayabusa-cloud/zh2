@@ -12,7 +12,9 @@ ByteStream OnData, OnReceipt and OnEnd belong to the native owner. On a started 
 
 ## Policy and scheduling
 
-A default Policy is provisioned with matching resident and resource capacity. Transport acquisition, input and sends use the urex policy. The driver checks ResumeFrontier when it resumes. A write completion can change application policy, so the driver checks again before continuing protocol work after settlement. If you supply Policy and Check, the binding also calls Check before parsing a borrowed input span. A refusal stops that parser quantum before it can deliver headers or DATA. If returning custom capacity can unblock the binding, arrange for it to call Wake.
+A default Policy is provisioned with matching resident and resource capacity. Transport acquisition, input and sends use the urex policy. The driver checks `ResumeFrontier` when it resumes. If you supply Policy and Check, the binding also calls Check before parsing a borrowed input span. A refusal stops that parser quantum before it can deliver headers or DATA. If returning custom capacity can unblock the binding, arrange for it to call Wake.
+
+Advancing a settled write can invoke `OnComplete` while peer input is buffered. The driver then returns the native receipt. If the callback closed the HTTP/2 connection, input delivery ends there. If the connection stays open, the driver checks `ResumeFrontier` again before parsing the buffered bytes.
 
 A peer window update wakes a send waiting for credit. A receipt wakes a pending native write, returning a protocol resource frees capacity, and a driver deadline wakes a draining connection. Queued DATA alone never keeps the driver runnable while its window is zero. Polling applications should use adaptive iox.Backoff on ErrWouldBlock and reset it after progress.
 
