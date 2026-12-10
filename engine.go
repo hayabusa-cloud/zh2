@@ -68,8 +68,9 @@ const (
 // Event borrows Headers and Data for read-only inspection during one guard
 // call. Stream is zero at client request admission. At other frontiers it
 // identifies the exact stream incarnation.
-// A denied command has no effect. Denied delivery resets its stream. Denied
-// resume aborts the connection if retracting output could break wire framing.
+// A denied command has no effect. Denied delivery calls [StreamRef.Reset]
+// with [ErrCodeCancel]. Denied resume aborts the connection if retracting
+// output could break wire framing.
 type Event struct {
 	Connection *Conn
 	Stream     StreamRef

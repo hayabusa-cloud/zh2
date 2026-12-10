@@ -65,7 +65,9 @@ Ordinary 204 and 304 responses forbid trailing field sections. Local trailer adm
 
 A successful CONNECT response establishes the tunnel even when the response also carries END_STREAM. The requester may continue sending tunnel DATA until it closes its own direction. A server omits Content-Length on successful CONNECT, 1xx and 204 responses. A client ignores Content-Length on a successful CONNECT. Further HEADERS on an established tunnel cause a stream error. The receiver still decodes the field block so that a sibling can reference entries it added to the shared HPACK table. [RFC 9113 §8.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5) · [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
 
-`Options.Check(Event)` runs at request, header and DATA admission, decoded header and DATA delivery, and output resume. Event fields are borrowed for the check. Request admission has a zero Stream; Connection still identifies its core. Rejected delivery resets the stream. If the resume check fails, the core aborts the connection because skipping the remaining output could leave a partial frame or desynchronize the HPACK tables. These checks do not replace the native transport Policy.
+`Options.Check(Event)` runs at request, header and DATA admission, decoded header and DATA delivery, and output resume. Event fields are borrowed for the check. At request admission, `Event.Stream` is zero and `Event.Connection` identifies the core.
+
+When the receive guard rejects HEADERS or DATA, the core suppresses that delivery and resets the stream with `ErrCodeCancel`. It queues RST_STREAM while output is open. After `OutputEnd` the cancellation is local and the core continues reading sibling streams. If the output resume check fails, the core aborts the connection because skipping the remaining output could leave a partial frame or desynchronize the HPACK tables. The native transport applies its own policy.
 
 ## Retirement
 

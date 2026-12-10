@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -549,6 +550,109 @@ func TestCoreGuardAtActualEdges(t *testing.T) {
 	}
 	if r, _ := ticket.Observe(); !r.Done || r.Err != deny || r.Written != 0 {
 		t.Fatalf("result=%+v", r)
+	}
+}
+
+func TestReceiveGuardCancelsOnlyItsStream(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		deny  zh2.Frontier
+		ended bool
+	}{
+		{"headers while writable", zh2.ReceiveHeadersFrontier, false},
+		{"headers after output end", zh2.ReceiveHeadersFrontier, true},
+		{"DATA while writable", zh2.ReceiveDataFrontier, false},
+		{"DATA after output end", zh2.ReceiveDataFrontier, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var headers, bodies, resets []uint32
+			fields := []zh2.Header{{Name: ":status", Value: "200"}, {Name: "x-batch", Value: "shared"}}
+			c := core(t, zh2.ClientRole, zh2.Options{
+				Check: func(e zh2.Event) error {
+					if e.Stream.ID() == 1 && e.Frontier == tc.deny {
+						return errors.New("response no longer wanted")
+					}
+					return nil
+				},
+				OnHeaders: func(s zh2.StreamRef, h []zh2.Header, end bool) {
+					headers = append(headers, s.ID())
+					if end || !slices.Equal(h, fields) {
+						t.Errorf("stream %d headers=%v end=%t", s.ID(), h, end)
+					}
+				},
+				OnData: func(s zh2.StreamRef, d zh2.DataChunk, end bool) {
+					bodies = append(bodies, s.ID())
+					if string(d.Bytes()) != "ok" || !end {
+						t.Errorf("stream %d DATA=%q end=%t", s.ID(), d.Bytes(), end)
+					}
+				},
+				OnReset: func(s zh2.StreamRef, code uint32) {
+					resets = append(resets, s.ID())
+					if code != zh2.ErrCodeCancel {
+						t.Errorf("stream %d reset code %d", s.ID(), code)
+					}
+				},
+				OnComplete: returning(t),
+			})
+			if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, _, err := c.Request(requestFields, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			outputs(t, c)
+			if tc.ended {
+				c.OutputEnd()
+			}
+			encoder := zh2.NewHpackEncoder(4096)
+			payload := []byte{1, 'o', 'k', 0}
+			for _, id := range []uint32{1, 3} {
+				if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders, id, encoder.Encode(nil, fields))); err != nil {
+					t.Fatalf("response headers on stream %d: %v", id, err)
+				}
+				flags := uint8(zh2.FlagPadded)
+				if id == 3 {
+					flags |= zh2.FlagEndStream
+				}
+				if err := input(t, c, wire(zh2.FrameData, flags, id, payload)); err != nil {
+					t.Fatalf("response body on stream %d: %v", id, err)
+				}
+			}
+			wantHeaders := []uint32{3}
+			if tc.deny == zh2.ReceiveDataFrontier {
+				wantHeaders = []uint32{1, 3}
+			}
+			if !slices.Equal(headers, wantHeaders) || !slices.Equal(bodies, []uint32{3}) || !slices.Equal(resets, []uint32{1}) || c.Closed() || c.Err() != nil {
+				t.Fatalf("headers=%v bodies=%v resets=%v parent=%v", headers, bodies, resets, c.Err())
+			}
+			var credit uint32
+			var wireResets []uint32
+			for _, f := range outputs(t, c) {
+				if tc.ended {
+					t.Fatalf("output after end: %v", f)
+				}
+				switch f.Type {
+				case zh2.FrameWindowUpdate:
+					n, err := zh2.ParseWindowUpdate(f)
+					if err != nil || f.StreamID != 0 {
+						t.Fatalf("credit for stream %d: %v", f.StreamID, err)
+					}
+					credit += n
+				case zh2.FrameRSTStream:
+					if code, err := zh2.ParseRSTStream(f); err != nil || code != zh2.ErrCodeCancel {
+						t.Fatalf("wire reset code=%d err=%v", code, err)
+					}
+					wireResets = append(wireResets, f.StreamID)
+				default:
+					t.Fatalf("unexpected output: %v", f)
+				}
+			}
+			if !tc.ended && (credit != uint32(2*len(payload)) || !slices.Equal(wireResets, []uint32{1})) {
+				t.Fatalf("connection credit=%d wire resets=%v", credit, wireResets)
+			}
+		})
 	}
 }
 
