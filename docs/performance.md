@@ -8,6 +8,7 @@ Measure on the compiler, kernel, CPU and workload you intend to deploy. Separate
 go test -timeout 120s -run '^TestCore(Provisioned|Connect)Allocations$' .
 go test -timeout 120s -run '^$' -bench 'Benchmark(CoreExchange|FrameEncodeDirect)$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreRequestAdmission(AfterBurst)?$' -benchmem -benchtime=200ms -count=10 .
+go test -timeout 120s -run '^$' -bench '^BenchmarkCorePeerReset$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCore(HeldTickets|FullCommandPool)$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreHeldLoans$' -benchmem -benchtime=200ms -count=10 .
 go test -timeout 120s -run '^$' -bench '^BenchmarkCoreBlockedOutput(WithHeldTickets)?$' -benchmem -benchtime=200ms -count=10 .
@@ -17,6 +18,8 @@ go test -timeout 120s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 .
 ```
 
 The CoreProvisioned and CoreConnect allocation tests measure the first exchange and then the total across 100 reused exchanges on one scheduler processor. A single allocation in either interval fails the check.
+
+CorePeerReset feeds a request and its peer reset in one parser call. It varies the connection's command capacity and the number of response writes awaiting output.
 
 CoreRetirement measures a retirement query after the last loan return and a repeated abort plus query while a closed connection still holds a loan. It varies the provisioned command and loan pool sizes. The initial abort is outside the timed loop.
 

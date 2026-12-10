@@ -106,6 +106,87 @@ func TestCommandReturnOrderAtAbort(t *testing.T) {
 	}
 }
 
+func TestPeerResetWithHeldTickets(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		slots    []int
+		admitted bool
+	}{
+		{"empty", nil, false},
+		{"one waiting", []int{3}, false},
+		{"one admitted", []int{3}, true},
+		{"reused slots", []int{3, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var completed []zh2.Ticket
+			c, s, tickets := fillCommandPool(t, 4, func(ticket zh2.Ticket) {
+				if r, _ := ticket.Observe(); r.Err == zh2.ErrStreamReset {
+					completed = append(completed, ticket)
+				}
+			})
+			if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			for _, i := range tc.slots {
+				if err := tickets[i].Return(); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				tickets[i], err = s.SendData([]byte{'x'}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out zh2.Output
+			if tc.admitted {
+				var err error
+				out, err = c.NextOutput()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ready, err := out.Ready(); !ready || err != nil {
+					t.Fatalf("DATA ready=%t err=%v", ready, err)
+				}
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := input(t, c, wire(zh2.FrameRSTStream, 0, s.ID(), []byte{0, 0, 0, byte(zh2.ErrCodeCancel)})); err != nil {
+				t.Fatal(err)
+			}
+			if tc.admitted {
+				if r, _ := tickets[tc.slots[0]].Observe(); r.Done || len(completed) != 0 {
+					t.Fatalf("before transport release: result=%+v completions=%v", r, completed)
+				}
+				if err := out.Advance(len(out.Bytes()), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var wantOrder []zh2.Ticket
+			for i, ticket := range tickets {
+				want := zh2.Result{Done: true, Released: true, WireWritten: 9}
+				if slices.Contains(tc.slots, i) {
+					want.Err, want.WireWritten = zh2.ErrStreamReset, 0
+					if tc.admitted {
+						want.Written, want.WireWritten = 1, 10
+					}
+					wantOrder = append(wantOrder, ticket)
+				}
+				if r, ok := ticket.Observe(); !ok || r != want {
+					t.Fatalf("slot %d: got %+v valid=%t, want %+v", i, r, ok, want)
+				}
+				if err := ticket.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(completed, wantOrder) {
+				t.Fatalf("completion order %v, want %v", completed, wantOrder)
+			}
+		})
+	}
+}
+
 func BenchmarkCoreFullCommandPool(b *testing.B) {
 	for _, count := range []int{16, 64, 512, 4097} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {

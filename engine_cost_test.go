@@ -5,6 +5,7 @@
 package zh2_test
 
 import (
+	"encoding/binary"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -272,6 +273,54 @@ func BenchmarkCoreRequestAdmission(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkCorePeerReset runs an opening request followed by RST_STREAM.
+// The response can have zero, one, or several commands awaiting output.
+func BenchmarkCorePeerReset(b *testing.B) {
+	for _, slots := range []int{64, 4096} {
+		for _, pending := range []int{0, 1, 3} {
+			b.Run("slots="+strconv.Itoa(slots)+"/pending="+strconv.Itoa(pending), func(b *testing.B) {
+				response := []zh2.Header{{Name: ":status", Value: "200"}}
+				var resets int
+				c := rawServer(b, zh2.Options{
+					Streams: 1, Commands: slots, CommandBytes: 256, Loans: 1,
+					HeaderFields: 8, HeaderBytes: 256, HeaderBlockBytes: 256,
+					OnComplete: returning(b),
+					OnReset:    func(zh2.StreamRef, uint32) { resets++ },
+					OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+						if pending == 0 {
+							return
+						}
+						if _, err := s.SendHeaders(response, false); err != nil {
+							b.Fatal(err)
+						}
+						for i := 1; i < pending; i++ {
+							if _, err := s.SendData(nil, false); err != nil {
+								b.Fatal(err)
+							}
+						}
+					},
+				})
+				open := fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)
+				reset := wire(zh2.FrameRSTStream, 0, 1, []byte{0, 0, 0, byte(zh2.ErrCodeCancel)})
+				frames := append(open, reset...)
+				id := uint32(1)
+				b.ReportAllocs()
+				for b.Loop() {
+					binary.BigEndian.PutUint32(frames[5:9], id)
+					binary.BigEndian.PutUint32(frames[len(open)+5:], id)
+					if n, err := c.Input(frames, 2); n != len(frames) || err != nil {
+						b.Fatalf("request and reset: n=%d err=%v", n, err)
+					}
+					id += 2
+				}
+				if resets != b.N {
+					b.Fatalf("observed %d resets for %d requests", resets, b.N)
+				}
+			})
+		}
 	}
 }
 

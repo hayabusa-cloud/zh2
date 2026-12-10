@@ -236,16 +236,23 @@ func (c *Conn) resetStream(i int, code uint32, notifyPeer bool) {
 	c.pinStream(s)
 	s.stream.Reset()
 	s.resetPending, s.resetCode = notifyPeer, code
-	for j := range c.commands {
-		x := &c.commands[j]
-		if !x.used || x.done || int(x.stream) != i || x.streamGeneration != s.generation {
-			continue
+	if s.commandHead == s.commandTail {
+		if s.commandHead != 0 {
+			c.resetCommand(int(s.commandHead - 1))
 		}
-		if c.barrier == j || c.out.live && c.out.command == j {
-			x.err = ErrStreamReset
-			continue
+	} else {
+		// Several completions can invoke callbacks. Preserve their slot order
+		// even when a callback returns a ticket and a sibling reuses its slot.
+		for j := range c.commands {
+			x := &c.commands[j]
+			if !x.used || x.done || int(x.stream) != i || x.streamGeneration != s.generation {
+				continue
+			}
+			c.resetCommand(j)
+			if s.commandHead == 0 {
+				break
+			}
 		}
-		c.complete(j, ErrStreamReset)
 	}
 	if c.opts.OnReset != nil {
 		c.opts.OnReset(c.ref(i), code)
@@ -253,6 +260,14 @@ func (c *Conn) resetStream(i int, code uint32, notifyPeer bool) {
 	c.unpinStream(s)
 	c.reap(i)
 	c.wake()
+}
+
+func (c *Conn) resetCommand(i int) {
+	if c.barrier == i || c.out.live && c.out.command == i {
+		c.commands[i].err = ErrStreamReset
+		return
+	}
+	c.complete(i, ErrStreamReset)
 }
 
 func headerValue(headers []Header, name string) string {
