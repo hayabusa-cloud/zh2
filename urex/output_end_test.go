@@ -20,12 +20,18 @@ import (
 
 func TestNativeOutputEndSettlesCommands(t *testing.T) {
 	policy := oneOutputRecord(t)
-	var stream zh2.StreamRef
-	var resets int
+	streams := make(map[uint32]zh2.StreamRef)
+	var resets, deliveries int
 	completed := make(map[zh2.Ticket]zh2.Result)
 	rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Policy: policy, Check: policy.Check, Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { streams[s.ID()] = s },
 		OnReset:   func(zh2.StreamRef, uint32) { resets++ },
+		OnData: func(s zh2.StreamRef, d zh2.DataChunk, end bool) {
+			deliveries++
+			if s.ID() != 5 || string(d.Bytes()) != "part" || !end {
+				t.Errorf("stream %d received %q, end=%t", s.ID(), d.Bytes(), end)
+			}
+		},
 		OnComplete: func(ticket zh2.Ticket) {
 			result, ok := ticket.Observe()
 			if !ok || !result.Done {
@@ -49,7 +55,16 @@ func TestNativeOutputEndSettlesCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	peerGET(t, rt, peer)
-	poll(t, rt, func() bool { return stream.Valid() })
+	fields := []zh2.Header{
+		{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/upload"},
+	}
+	encoder := zh2.NewHpackEncoder(4096)
+	for _, id := range []uint32{3, 5} {
+		peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders, id, encoder.Encode(nil, fields))
+	}
+	poll(t, rt, func() bool { return len(streams) == 3 })
+	stream := streams[1]
 	core := stream.Connection()
 	endpoint, ok := binding.Endpoint(core)
 	if !ok {
@@ -84,6 +99,15 @@ func TestNativeOutputEndSettlesCommands(t *testing.T) {
 	poll(t, rt, func() bool { return resets != 0 || core.Closed() })
 	if resets != 1 || core.Closed() {
 		t.Errorf("peer reset after local FIN: events=%d closed=%t err=%v", resets, core.Closed(), core.Err())
+	}
+	if err := streams[3].Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	peerInput(t, peer, zh2.FrameData, zh2.FlagEndStream, 3, []byte("last"))
+	peerInput(t, peer, zh2.FrameData, zh2.FlagEndStream, 5, []byte("part"))
+	poll(t, rt, func() bool { return deliveries != 0 || core.Closed() })
+	if resets != 2 || deliveries != 1 || core.Closed() || core.Err() != nil {
+		t.Fatalf("after local cancel: resets=%d deliveries=%d parent=%v", resets, deliveries, core.Err())
 	}
 }
 

@@ -573,14 +573,15 @@ func (c *Conn) receiveData(f Frame) error {
 		c.returnCredit(-1, credit)
 		return nil
 	}
-	if !c.streams[i].stream.canRecvData() {
+	s := &c.streams[i]
+	if !s.stream.canRecvData() {
 		c.returnCredit(-1, credit)
-		if c.streams[i].stream.State == StreamClosed && c.streams[i].commandTail == 0 {
+		// A reset stream can still have a write awaiting transport release.
+		if s.stream.State == StreamClosed && (s.reset || s.commandTail == 0) {
 			return nil
 		}
 		return c.streamError(f.StreamID, ErrCodeStreamClosed)
 	}
-	s := &c.streams[i]
 	if c.role == ClientRole && !s.localOpened {
 		return c.fail(ErrProtocolError, ErrCodeProtocolError)
 	}

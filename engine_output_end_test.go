@@ -234,6 +234,115 @@ func TestMissingPingReplyPreservesAcceptedFrame(t *testing.T) {
 	}
 }
 
+func TestOutputEndKeepsSiblingInputAfterLocalReset(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		accepted, releaseFirst bool
+	}{
+		{"DATA before discard", false, false},
+		{"DATA after discard", false, true},
+		{"DATA before receipt", true, false},
+		{"DATA after receipt", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var first zh2.StreamRef
+			var resets, deliveries int
+			c := rawServer(t, zh2.Options{
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+					if s.ID() == 1 {
+						first = s
+					}
+				},
+				OnReset: func(s zh2.StreamRef, code uint32) {
+					resets++
+					if s.ID() != 1 || code != zh2.ErrCodeCancel {
+						t.Errorf("reset stream %d with code %d", s.ID(), code)
+					}
+				},
+				OnData: func(s zh2.StreamRef, d zh2.DataChunk, end bool) {
+					deliveries++
+					if s.ID() != 3 || string(d.Bytes()) != "next" || !end {
+						t.Errorf("stream %d received %q, end=%t", s.ID(), d.Bytes(), end)
+					}
+				},
+			})
+			headers := []zh2.Header{
+				{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"},
+				{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/upload"},
+			}
+			for _, id := range []uint32{1, 3} {
+				if err := input(t, c, fieldsWire(id, zh2.FlagEndHeaders, headers)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head, err := first.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			if err := head.Return(); err != nil {
+				t.Fatal(err)
+			}
+			body, err := first.SendData([]byte("ack"), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.accepted {
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.OutputEnd()
+			if err := first.Reset(zh2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+			release := func() {
+				t.Helper()
+				if tc.accepted {
+					if err := out.Advance(len(out.Bytes()), nil); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := out.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.releaseFirst {
+				release()
+			}
+			if err := input(t, c, wire(zh2.FrameData, zh2.FlagEndStream|zh2.FlagPadded, 1, []byte{1, 'x', 0})); err != nil {
+				t.Fatalf("DATA for canceled stream: %v", err)
+			}
+			if err := input(t, c, wire(zh2.FrameData, zh2.FlagEndStream, 3, []byte("next"))); err != nil {
+				t.Fatalf("sibling DATA: %v", err)
+			}
+			if !tc.releaseFirst {
+				if r, ok := body.Observe(); !ok || r.Done {
+					t.Fatalf("before transport release: %+v", r)
+				}
+				release()
+			}
+			want := zh2.Result{Done: true, Released: true, Err: zh2.ErrStreamReset}
+			if tc.accepted {
+				want.Written = len("ack")
+				want.WireWritten = zh2.FrameSize(want.Written)
+			}
+			if r, ok := body.Observe(); !ok || r != want {
+				t.Fatalf("write result: %+v, want %+v", r, want)
+			}
+			if err := body.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if resets != 1 || deliveries != 1 || c.Closed() || c.Err() != nil {
+				t.Fatalf("resets=%d deliveries=%d parent=%v", resets, deliveries, c.Err())
+			}
+		})
+	}
+}
+
 func TestResetWriteAtOutputEnd(t *testing.T) {
 	for _, tc := range []struct {
 		name                             string
