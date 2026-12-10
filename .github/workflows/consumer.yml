@@ -1,6 +1,8 @@
 name: Module consumer
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       module_version:
@@ -13,10 +15,11 @@ permissions:
 
 jobs:
   consume:
+    name: Install the released module
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      MODULE_VERSION: ${{ inputs.module_version }}
+      MODULE_VERSION: ${{ github.event.release.tag_name || inputs.module_version }}
       GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v7
@@ -28,5 +31,41 @@ jobs:
           cache: false
       - name: Run portable consumer
         run: bash .github/check-consumer.sh core "$MODULE_VERSION"
-      - name: Run native binding consumer
-        run: bash .github/check-consumer.sh native "$MODULE_VERSION"
+      - name: Compile native binding consumer
+        run: |
+          bundle="$RUNNER_TEMP/zh2-installed"
+          mkdir "$bundle"
+          bash .github/check-consumer.sh native "$MODULE_VERSION" "$bundle/zh2-native"
+          cd "$bundle"
+          sha256sum zh2-native > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zh2-installed-consumer
+          path: ${{ runner.temp }}/zh2-installed/
+          if-no-files-found: error
+          retention-days: 1
+
+  native:
+    name: Run the installed binding on io_uring
+    needs: consume
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zh2-installed-consumer
+          path: ${{ runner.temp }}/zh2-installed
+      - name: Verify and run the consumer
+        working-directory: ${{ runner.temp }}/zh2-installed
+        shell: bash
+        run: |
+          uname -srmo
+          dpkg --compare-versions "$(uname -r)" ge 6.18
+          sha256sum --check --strict SHA256SUMS
+          chmod u+x zh2-native
+          # One default urex ring registers 64 MiB.
+          limit=$(ulimit -Sl)
+          if [[ "$limit" != unlimited ]] && (( limit < 65536 )); then
+            ulimit -Sl 65536 2>/dev/null || sudo -n prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          timeout 30s ./zh2-native

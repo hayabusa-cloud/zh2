@@ -1,14 +1,30 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
-
 # zh2
 
-`zh2` ofrece HTTP/2 a los clientes y servidores de urex. Un servicio puede devolver una línea con `ok` a `GET /healthz` y enviar solo las cabeceras cuando un balanceador lo comprueba con HEAD. Cada solicitud lleva un `StreamRef` para la respuesta, incluso cuando varias comparten una conexión TCP.
+[![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zh2.svg)](https://pkg.go.dev/code.hybscloud.com/zh2)
+[![CI](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml)
+[![Benchmarks](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zh2/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zh2)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-El runtime de urex gestiona el transporte sobre io_uring. En Linux, `code.hybscloud.com/zh2/urex` conecta su `ByteStream` y su `Driver` a un núcleo portable de Go que procesa las tramas HTTP/2, HPACK y el control de flujo con memoria acotada por conexión. Los ejemplos usan TCP sin cifrar, las herramientas estándar de Go 1.27 o posterior y Linux 6.18 o posterior.
+[English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
+
+Con `zh2`, un servicio urex puede responder a un sondeo de salud mientras otra solicitud sigue usando la misma conexión TCP. Cada solicitud llega con un `StreamRef` que el manejador utiliza para responder por ese flujo. Un cliente urex puede usar la misma integración para abrir flujos y recibir respuestas.
+
+En Linux, `code.hybscloud.com/zh2/urex` conecta el `ByteStream` y el `Driver` del runtime urex, basados en io_uring, con un núcleo portable escrito en Go. El núcleo procesa las tramas HTTP/2, la compresión HPACK y el control de flujo con memoria acotada por conexión.
+
+## Instalación
+
+Instale el módulo con las herramientas estándar de Go 1.27 o posterior. Los ejemplos nativos utilizan HTTP/2 sin cifrar sobre TCP en Linux 6.18 o posterior. Reserve 64 MiB de memoria bloqueable por cada anillo de urex con la configuración predeterminada, o 128 MiB si ejecuta el cliente y el servidor con la misma cuenta.
+
+```sh
+go get code.hybscloud.com/zh2
+```
+
+Al compilar por separado, Go usa la versión publicada de `urex` que indica el manifiesto del módulo. Para desarrollar los dos módulos juntos puede usar un espacio de trabajo de Go. [Dependencias del módulo](go.mod)
 
 ## Middleware urex
 
-Para confirmar que el servicio responde, basta con devolver `204 No Content` en un solo bloque de cabeceras. El argumento `true` de `SendHeaders` termina la respuesta con ese bloque.
+El servicio ofrece dos rutas para comprobar su estado. Para `/ping`, envía `204 No Content` en un único bloque de cabeceras. Al pasar `true` a `SendHeaders`, la respuesta termina con ese bloque.
 
 ```go
 pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -203,10 +219,8 @@ Para cerrar la conexión de forma ordenada, llame a `Conn.Drain(deadline)` mient
 
 ## Verificación y rendimiento
 
-Al compilar por separado, Go usa la versión publicada de `urex` que indica el manifiesto del módulo. Para desarrollar los dos módulos juntos puede usar un espacio de trabajo de Go. [Dependencias del módulo](go.mod)
+Ejecute `go test -count=1 .` para probar el núcleo portable. En Linux 6.18 o posterior, con io_uring y la interfaz de loopback disponibles, ejecute `go test -race -count=1 ./...` para probar también la integración nativa. [Comandos de prueba](agents/verification.md)
 
-Ejecute `go test -count=1 .` para probar el núcleo portable. Las pruebas nativas usan io_uring y la interfaz de loopback en Linux 6.18 o posterior. [Comandos de prueba](agents/verification.md)
-
-La integración nativa copia la salida HTTP/2 en búferes de urex. Mida por separado el coste de abrir una conexión y el de intercambiar solicitudes en una conexión que ya está abierta. [Benchmarks y comprobación de asignaciones de memoria](docs/performance.md)
+Los benchmarks miden un intercambio HTTP/2 completo, la codificación de tramas y el coste de despertar el controlador nativo y ejecutar un ciclo de sondeo. Cada ejecución registra tiempos, asignaciones de memoria y datos del equipo. La integración copia la salida en búferes de urex. Mida por separado el coste de abrir una conexión y el de atender solicitudes en una ya establecida. [Benchmarks y comprobación de asignaciones de memoria](docs/performance.md)
 
 [Adaptar un manejador de urex a HTTP/2](docs/migration.md) · [Guía de contribución](AGENTS.md)

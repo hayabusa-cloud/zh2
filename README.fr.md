@@ -1,14 +1,30 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
-
 # zh2
 
-`zh2` prend en charge HTTP/2 pour les clients et les serveurs urex. Un service peut répondre `ok` à `GET /healthz` et renvoyer les seuls en-têtes lorsqu’un répartiteur de charge l’interroge avec HEAD. Chaque requête arrive avec un `StreamRef` pour sa réponse, même lorsque plusieurs requêtes partagent la connexion TCP.
+[![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zh2.svg)](https://pkg.go.dev/code.hybscloud.com/zh2)
+[![CI](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml)
+[![Benchmarks](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zh2/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zh2)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Le runtime urex gère le transport sur io_uring. Sous Linux, `code.hybscloud.com/zh2/urex` relie son `ByteStream` et son `Driver` à un cœur portable écrit en Go. Ce cœur traite les trames HTTP/2, HPACK et le contrôle de flux dans un espace mémoire borné par connexion. Les exemples utilisent TCP en clair, la chaîne d’outils standard de Go 1.27 ou ultérieur et Linux 6.18 ou ultérieur.
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
+
+Avec `zh2`, un service urex peut répondre à une sonde de santé pendant qu’une autre requête utilise la même connexion TCP. Chaque requête fournit un `StreamRef` au gestionnaire pour qu’il réponde sur le flux correspondant. Un client urex utilise la même liaison pour ouvrir des flux et recevoir les réponses.
+
+Sous Linux, `code.hybscloud.com/zh2/urex` relie le `ByteStream` et le `Driver` du runtime urex, qui s’appuient sur io_uring, à un cœur portable écrit en Go. Ce cœur traite les trames HTTP/2, la compression HPACK et le contrôle de flux dans un espace mémoire borné pour chaque connexion.
+
+## Installation
+
+Installez le module avec la chaîne d’outils standard de Go 1.27 ou ultérieur. Les exemples natifs utilisent HTTP/2 en clair sur TCP sous Linux 6.18 ou ultérieur. Prévoyez 64 Mio de mémoire verrouillable par anneau urex dans sa configuration par défaut, ou 128 Mio si le client et le serveur tournent sous le même compte.
+
+```sh
+go get code.hybscloud.com/zh2
+```
+
+Le module se compile seul avec la version publiée de `urex` indiquée dans son manifeste. Pour développer les deux modules ensemble, utilisez un espace de travail Go. [Dépendances du module](go.mod)
 
 ## Middleware urex
 
-Pour confirmer que le service répond, un seul bloc d’en-têtes suffit. En passant `true` à `SendHeaders`, le gestionnaire termine la réponse `204 No Content` avec ces en-têtes.
+Le service expose deux points de contrôle. Pour `/ping`, il envoie `204 No Content` dans un seul bloc d’en-têtes. Passer `true` à `SendHeaders` termine la réponse avec ce bloc.
 
 ```go
 pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -203,10 +219,8 @@ Pour arrêter le service, appelez `Conn.Drain(deadline)` pendant que le transpor
 
 ## Vérification et performances
 
-Le module se compile seul avec la version publiée de `urex` indiquée dans son manifeste. Pour développer les deux modules ensemble, utilisez un espace de travail Go. [Dépendances du module](go.mod)
+Exécutez `go test -count=1 .` pour tester le cœur portable. Sous Linux 6.18 ou ultérieur, avec io_uring et l’interface de bouclage disponibles, lancez `go test -race -count=1 ./...` pour tester aussi la liaison native. [Commandes de test](agents/verification.md)
 
-Exécutez `go test -count=1 .` pour tester le cœur portable. Les tests natifs utilisent io_uring et l’interface de bouclage sous Linux 6.18 ou ultérieur. [Commandes de test](agents/verification.md)
-
-La liaison native copie la sortie HTTP/2 dans des tampons gérés par urex. Mesurez séparément le coût d’ouverture d’une connexion et celui des échanges sur une connexion déjà ouverte. [Mesures de performance et d’allocation](docs/performance.md)
+Les benchmarks mesurent un échange HTTP/2 complet, l’encodage des trames et le coût d’un réveil du pilote natif suivi d’un tour de boucle. Chaque exécution enregistre les durées, les allocations et les caractéristiques de la machine. La liaison copie les données sortantes dans des tampons gérés par urex. Mesurez séparément l’ouverture d’une connexion et les échanges sur une connexion établie. [Mesures de performance et d’allocation](docs/performance.md)
 
 [Adapter un gestionnaire urex à HTTP/2](docs/migration.md) · [Guide de contribution](AGENTS.md)

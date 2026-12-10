@@ -2,6 +2,8 @@
 
 Measure on the compiler, kernel, CPU and workload you intend to deploy. Separate cold provisioning, provisioned protocol execution, native I/O, and allocating convenience codecs. Record Go version, kernel, architecture, CPU, relevant settings and the selected module graph.
 
+The hosted benchmarks run the core exchange, both frame encoders and five native resident wake cases on Linux/amd64 and Linux/arm64. Each runner uses one Go scheduler processor and collects ten samples per case with a 200 ms benchmark duration. Open a run for the mean time and allocations per operation. Its artifact contains every sample, the Go version, the module graph and the host details. Compare runs on the same architecture when evaluating a change. [Benchmark runs](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml)
+
 ## Core and direct codec measurements
 
 ```bash

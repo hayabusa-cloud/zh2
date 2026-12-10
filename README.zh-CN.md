@@ -1,14 +1,30 @@
-[English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
-
 # zh2
 
-`zh2` 为 urex 客户端和服务端提供 HTTP/2 支持。一个服务可以在收到 `GET /healthz` 时返回一行 `ok`，在负载均衡器发来 HEAD 请求时只返回响应头。每个请求都带有自己的 `StreamRef`，即使多个请求共用一条 TCP 连接，处理函数也能沿各自的流回复。
+[![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zh2.svg)](https://pkg.go.dev/code.hybscloud.com/zh2)
+[![CI](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml)
+[![Benchmarks](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zh2/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zh2)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-底层的 io_uring 传输由 urex 运行时管理。在 Linux 上，`code.hybscloud.com/zh2/urex` 通过 urex 的 `ByteStream` 和 `Driver` 驱动可移植的 Go 协议核心。核心在每条连接预留的空间内处理 HTTP/2 帧、HPACK 和流量控制。以下示例使用明文 TCP，运行环境为标准 Go 1.27 或更高版本及 Linux 6.18 或更高版本。
+[English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
+
+使用 `zh2` 的 urex 服务可以在处理一个请求的同时，通过同一条 TCP 连接响应健康探测。每个请求都有自己的 `StreamRef`，处理函数用它在对应的流上发送响应。urex 客户端也可以用同一个绑定打开流并接收响应。
+
+在 Linux 上，`code.hybscloud.com/zh2/urex` 将 urex 运行时基于 io_uring 的 `ByteStream` 和 `Driver` 接到可移植的 Go 协议核心。核心在每条连接预留的空间内处理 HTTP/2 帧、HPACK 和流量控制。
+
+## 安装
+
+使用标准 Go 1.27 或更高版本安装模块。原生示例在 Linux 6.18 或更高版本上运行，通过 TCP 使用明文 HTTP/2。默认配置的每个 urex 环需要 64 MiB 可锁定内存。用同一账号同时运行客户端和服务端时，请预留 128 MiB。
+
+```sh
+go get code.hybscloud.com/zh2
+```
+
+单独构建时，Go 使用模块清单指定的 `urex` 发布版本。要同时开发两个模块，可以使用 Go 工作区。[模块依赖](go.mod)
 
 ## urex 中间件
 
-探测请求只需要一个应答时，服务端可以用一个头块返回 `204 No Content`。传给 `SendHeaders` 的 `true` 表示响应随头块结束。
+这个服务提供两个健康检查端点。对于 `/ping`，它用一个头块返回 `204 No Content`。将 `SendHeaders` 的最后一个参数设为 `true`，响应便随这个头块结束。
 
 ```go
 pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -203,10 +219,8 @@ handler := binding.Middleware()(&events)
 
 ## 验证与性能
 
-单独构建时，Go 使用模块清单指定的 `urex` 发布版本。要同时开发两个模块，可以使用 Go 工作区。[模块依赖](go.mod)
+运行 `go test -count=1 .` 可以测试可移植核心。在支持 io_uring 和本机回环的 Linux 6.18 或更高版本上，运行 `go test -race -count=1 ./...` 还可以测试原生绑定。[测试命令](agents/verification.md)
 
-运行 `go test -count=1 .` 测试可移植核心。原生绑定测试在 Linux 6.18 或更高版本上使用 io_uring 和本机回环接口。[测试命令](agents/verification.md)
-
-原生绑定将 HTTP/2 输出复制到 urex 管理的缓冲区。请分别测量建立连接的成本和在已有连接上完成请求的成本。[基准测试与内存分配检查](docs/performance.md)
+基准测试分别测量一次完整的 HTTP/2 交换、帧编码，以及唤醒并轮询一次原生驱动的成本。每次运行都会记录耗时、内存分配和主机信息。绑定会把输出复制到 urex 管理的缓冲区。请分别测量建立连接和在已有连接上处理请求的成本。[基准测试与内存分配检查](docs/performance.md)
 
 [让 urex 处理程序支持 HTTP/2](docs/migration.md) · [开发指南](AGENTS.md)

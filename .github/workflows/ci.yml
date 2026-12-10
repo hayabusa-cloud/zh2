@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -19,101 +19,79 @@ env:
   GOTOOLCHAIN: local
   GOPROXY: ${{ vars.GOPROXY || 'https://proxy.golang.org,direct' }}
 
-defaults:
-  run:
-    working-directory: zh2
-
 jobs:
   portable:
     name: Portable core on Go ${{ matrix.go-version }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        go-version: ['1.27.x', 'stable']
+        go-version: ['1.27.x', stable]
     steps:
       - uses: actions/checkout@v7
         with:
-          path: zh2
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-          cache-dependency-path: zh2/go.sum
-      - name: Test and cross-compile the portable core
+      - name: Test the core and cross-build its portable targets
         run: |
           go version
-          go test -timeout 120s -count=1 .
-          GOOS=windows GOARCH=amd64 go build .
-          GOOS=darwin GOARCH=arm64 go build .
+          go test -mod=readonly -timeout 120s -count=1 .
+          GOOS=windows GOARCH=amd64 go build -mod=readonly .
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly .
+      - name: Check formatting, modules and native build targets
+        if: matrix.go-version == '1.27.x'
+        run: |
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
+          go mod tidy -diff
+          go mod verify
+          go vet -mod=readonly ./...
+          deps=$(go list -mod=readonly -deps .)
+          if grep -Eq '^code\.hybscloud\.com/(urex|uring)(/|$)' <<< "$deps"; then
+            echo 'The portable core imports the Linux runtime.' >&2
+            exit 1
+          fi
+          for arch in amd64 arm64 riscv64 loong64; do
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -mod=readonly ./...
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -mod=readonly -c -o /dev/null ./...
+          done
 
-  build:
-    name: Native checks and test binaries
+  native:
+    name: Linux on ${{ matrix.runner }} (Go ${{ matrix.go-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-26.04-arm]
+        go-version: ['1.27.x', stable]
+    uses: ./.github/workflows/native.yml
+    with:
+      runner: ${{ matrix.runner }}
+      go-version: ${{ matrix.go-version }}
+      coverage: ${{ matrix.runner == 'ubuntu-latest' && matrix.go-version == '1.27.x' }}
+
+  coverage:
+    name: Publish core and native coverage
+    needs: [portable, native]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
-          path: zh2
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.27.x'
-          cache-dependency-path: zh2/go.sum
-      - name: Formatting, module closure and vet
-        run: |
-          test -z "$(gofmt -l .)"
-          go mod tidy -diff
-          go vet ./...
-      - name: Build test executables and cross-compile
-        run: |
-          mkdir -p "$RUNNER_TEMP/zh2-tests/normal" "$RUNNER_TEMP/zh2-tests/race"
-          go test -c -o "$RUNNER_TEMP/zh2-tests/normal/" ./...
-          go test -race -c -o "$RUNNER_TEMP/zh2-tests/race/" ./...
-          for architecture in amd64 arm64 riscv64 loong64; do
-            GOOS=linux GOARCH="$architecture" CGO_ENABLED=0 go build ./...
-          done
-          go version > "$RUNNER_TEMP/zh2-tests/compiler.txt"
-          go list -m all > "$RUNNER_TEMP/zh2-tests/modules.txt"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: zh2-test-binaries
-          path: ${{ runner.temp }}/zh2-tests/
-          if-no-files-found: error
-
-  kernel:
-    name: Native Linux normal and race tests
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
       - uses: actions/download-artifact@v8
         with:
-          name: zh2-test-binaries
-          path: ${{ runner.temp }}/zh2-tests
-      - name: Validate kernel and run every test
-        working-directory: ${{ runner.temp }}/zh2-tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          uname -srmo
-          IFS=. read -r major minor _ <<< "$(uname -r)"
-          if (( major < 6 || (major == 6 && minor < 18) )); then
-            echo 'Native tests require Linux 6.18 or later.' >&2
-            exit 1
-          fi
-          cat compiler.txt
-          for required in {normal,race}/{zh2,urex}.test; do
-            if [[ ! -f "$required" ]]; then
-              echo "Missing required test binary $required" >&2
-              exit 1
-            fi
-          done
-          for binary in {normal,race}/*.test; do
-            chmod u+x "$binary"
-            "$binary" -test.timeout=120s -test.v | tee "$binary.log"
-            if grep -q -- '--- SKIP:' "$binary.log"; then
-              echo 'A required native test was skipped.'
-              exit 1
-            fi
-          done
+          name: zh2-results-ubuntu-latest-1.27.x
+          path: ${{ runner.temp }}/zh2-results
+      - uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/urex.out
+          disable_search: true
+          fail_ci_if_error: true

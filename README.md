@@ -1,17 +1,30 @@
+# zh2
+
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zh2.svg)](https://pkg.go.dev/code.hybscloud.com/zh2)
+[![CI](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml)
+[![Benchmarks](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zh2/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zh2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-# zh2
+With `zh2`, a urex service can answer a health probe while another request is still using the same TCP connection. Each request arrives with a `StreamRef` that the handler uses to send its response. A urex client can use the same binding to open streams and receive replies.
 
-`zh2` handles HTTP/2 for urex clients and servers. A service can return `ok` for `GET /healthz` and just the headers when a load balancer checks the same endpoint with HEAD. Each request comes with a `StreamRef` for its reply, even when several requests share a TCP connection.
+On Linux, `code.hybscloud.com/zh2/urex` connects the runtime’s io_uring-backed `ByteStream` and `Driver` to a portable Go core. The core handles HTTP/2 framing, HPACK and flow control in bounded storage for each connection.
 
-The urex runtime owns the io_uring transport. On Linux, `code.hybscloud.com/zh2/urex` connects its `ByteStream` and `Driver` to a portable Go core that handles HTTP/2 frames, HPACK and flow control in bounded per-connection storage. The examples below use cleartext TCP, standard Go 1.27 or later and Linux 6.18 or later.
+## Installation
+
+Install the module with standard Go 1.27 or later. The native examples use cleartext HTTP/2 over TCP on Linux 6.18 or later. Allow 64 MiB of locked memory per default urex ring, or 128 MiB when the client and server run under the same account.
+
+```sh
+go get code.hybscloud.com/zh2
+```
+
+Standalone builds use the published `urex` version selected in the module manifest. A Go workspace lets you develop both modules together. [Module dependencies](go.mod)
 
 ## Native middleware
 
-A service that only needs to acknowledge a ping can send `204 No Content` in one header block. Passing `true` to `SendHeaders` ends the response with those headers.
+The service exposes two health probes. For `/ping`, it sends `204 No Content` in a single header block. Passing `true` to `SendHeaders` ends the response with those headers.
 
 ```go
 pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -206,10 +219,8 @@ To shut down gracefully, call `Conn.Drain(deadline)` while the transport can sti
 
 ## Verification and performance
 
-Standalone builds use the published `urex` version selected in the module manifest. A Go workspace lets you develop both modules together. [Module dependencies](go.mod)
+Run `go test -count=1 .` for the portable core. On Linux 6.18 or later with io_uring and loopback available, run `go test -race -count=1 ./...` to exercise the native binding as well. [Test commands](agents/verification.md)
 
-Run `go test -count=1 .` for the portable core. The native tests use io_uring and loopback on Linux 6.18 or later. [Test commands](agents/verification.md)
-
-The native binding copies HTTP/2 output into urex-owned buffers. Measure connection setup separately from exchanges on a connection that is already open. [Benchmarks and allocation checks](docs/performance.md)
+The benchmark workflow measures a complete HTTP/2 exchange, frame encoding and the cost of waking and polling the native driver. Each run records timings, allocations and host details. The binding copies output into urex-owned buffers. Measure connection setup separately from work on an open connection. [Benchmarks and allocation checks](docs/performance.md)
 
 [Moving a urex handler to HTTP/2](docs/migration.md) · [Contributor guide](AGENTS.md)

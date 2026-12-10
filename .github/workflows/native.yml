@@ -1,0 +1,173 @@
+name: Native execution
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      go-version:
+        type: string
+        default: '1.27.x'
+      benchmarks:
+        type: boolean
+        default: false
+      coverage:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build test binaries
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    env:
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      GOPROXY: ${{ vars.GOPROXY || 'https://proxy.golang.org,direct' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go-version }}
+      - name: Compile suites and record their build inputs
+        env:
+          BENCHMARKS: ${{ inputs.benchmarks }}
+          COVERAGE: ${{ inputs.coverage }}
+        run: |
+          bundle="$RUNNER_TEMP/zh2-tests"
+          mkdir -p "$bundle/normal"
+          go test -mod=readonly -c -o "$bundle/normal/" ./...
+          if [[ "$BENCHMARKS" == false ]]; then
+            mkdir "$bundle/race"
+            go test -mod=readonly -race -c -o "$bundle/race/" ./...
+          fi
+          if [[ "$COVERAGE" == true ]]; then
+            mkdir "$bundle/coverage"
+            go test -mod=readonly -covermode=atomic -coverpkg=./... -c -o "$bundle/coverage/" . ./urex
+          fi
+          go version > "$bundle/compiler.txt"
+          echo "$GITHUB_SHA" >> "$bundle/compiler.txt"
+          go list -mod=readonly -m all > "$bundle/modules.txt"
+          cd "$bundle"
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zh2-binaries-${{ inputs.runner }}-${{ inputs.go-version }}
+          path: ${{ runner.temp }}/zh2-tests/
+          if-no-files-found: error
+          retention-days: 1
+
+  run:
+    name: Run on io_uring
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zh2-binaries-${{ inputs.runner }}-${{ inputs.go-version }}
+          path: ${{ runner.temp }}/zh2-tests
+      - name: Check the host and verify the binaries
+        working-directory: &bundle-dir ${{ runner.temp }}/zh2-tests
+        run: |
+          report="$RUNNER_TEMP/zh2-results"
+          mkdir "$report"
+          echo "REPORT=$report" >> "$GITHUB_ENV"
+          { uname -srmo; lscpu; taskset -pc "$$"; } > "$report/environment.txt"
+          uname -srmo
+          IFS=. read -r major minor _ <<< "$(uname -r)"
+          if (( major < 6 || (major == 6 && minor < 18) )); then
+            echo 'Native execution requires Linux 6.18 or later.' >&2
+            exit 1
+          fi
+          if [[ $(uname -m) == aarch64 ]]; then
+            grep -qw uscat /proc/cpuinfo || { echo 'FEAT_LSE2 is required.' >&2; exit 1; }
+          fi
+          sha256sum --check --quiet SHA256SUMS
+          cp compiler.txt modules.txt SHA256SUMS "$report/"
+          cat compiler.txt
+          find . -type f -name '*.test' -exec chmod u+x {} +
+      - name: Run normal, race and coverage suites
+        if: '!inputs.benchmarks'
+        working-directory: *bundle-dir
+        env:
+          COVERAGE: ${{ inputs.coverage }}
+        run: |
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          run_suite() {
+            local binary=$1 log=$2
+            shift 2
+            "$binary" -test.timeout=120s -test.v "$@" 2>&1 | tee "$log"
+            if grep -q -- '--- SKIP:' "$log"; then
+              echo "A required test was skipped in $binary" >&2
+              return 1
+            fi
+          }
+          for mode in normal race; do
+            test -x "$mode/zh2.test"
+            test -x "$mode/urex.test"
+            for binary in "$mode"/*.test; do
+              run_suite "$binary" "$REPORT/$mode-$(basename "$binary" .test).log"
+            done
+          done
+          if [[ "$COVERAGE" == true ]]; then
+            for package in zh2 urex; do
+              run_suite "coverage/$package.test" "$REPORT/coverage-$package.log" "-test.coverprofile=$REPORT/$package.out"
+            done
+            grep -Eq '^code\.hybscloud\.com/zh2/[^/]+\.go:' "$REPORT/zh2.out"
+            grep -Eq '^code\.hybscloud\.com/zh2/urex/[^/]+\.go:' "$REPORT/urex.out"
+          fi
+      - name: Measure HTTP/2 exchange, frame encoding and native wake
+        if: inputs.benchmarks
+        working-directory: *bundle-dir
+        env:
+          GOMAXPROCS: '1'
+        run: |
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "GOMAXPROCS=$GOMAXPROCS" >> "$REPORT/environment.txt"
+          flags=(-test.run '^$' -test.cpu=1 -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s)
+          normal/zh2.test "${flags[@]}" -test.bench '^(BenchmarkCoreExchange|BenchmarkFrameEncodeDirect)$' | tee "$REPORT/core.txt"
+          normal/urex.test "${flags[@]}" -test.bench '^BenchmarkNativeResidentWake$' | tee "$REPORT/native.txt"
+
+          summary="$REPORT/summary.md"
+          echo 'Mean of ten samples per workload. The artifact includes every sample and the build and host details.' > "$summary"
+          printf '\n| Workload | ns/op | B/op | allocs/op |\n|---|---:|---:|---:|\n' >> "$summary"
+          cases=(
+            BenchmarkCoreExchange BenchmarkFrameEncodeDirect/{codec,direct}
+            BenchmarkNativeResidentWake/residents=1/peak=0/live=0
+            BenchmarkNativeResidentWake/residents=1/peak=1/live=1
+            BenchmarkNativeResidentWake/residents=256/peak=0/live=0
+            BenchmarkNativeResidentWake/residents=256/peak=16/live=1
+            BenchmarkNativeResidentWake/residents=16/peak=16/live=16
+          )
+          for bench in "${cases[@]}"; do
+            awk -v bench="$bench" '
+              { name=$1; sub(/-[0-9]+$/, "", name) }
+              name == bench && $2 ~ /^[1-9][0-9]*$/ {
+                for (i=4; i<=NF; i+=2) { sum[$i]+=$(i-1); count[$i]++ }
+              }
+              END {
+                if (count["ns/op"] != 10 || count["B/op"] != 10 || count["allocs/op"] != 10) {
+                  print "Incomplete benchmark samples for " bench > "/dev/stderr"; exit 1
+                }
+                printf "| `%s` | %.2f | %.2f | %.2f |\n", bench, sum["ns/op"]/10, sum["B/op"]/10, sum["allocs/op"]/10
+              }' "$REPORT/core.txt" "$REPORT/native.txt" >> "$summary"
+          done
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ inputs.benchmarks && 'zh2-benchmarks' || 'zh2-results' }}-${{ inputs.runner }}-${{ inputs.go-version }}
+          path: ${{ runner.temp }}/zh2-results/
+          if-no-files-found: warn
+          retention-days: 14

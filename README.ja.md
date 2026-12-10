@@ -1,14 +1,30 @@
-[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
-
 # zh2
 
-`zh2` は urex のクライアントとサーバーで HTTP/2 を扱うための Go パッケージです。たとえば `GET /healthz` には `ok` の 1 行を、ロードバランサーからの HEAD にはヘッダーだけを返せます。複数のリクエストがひとつの TCP 接続を共有していても、それぞれの `StreamRef` を使って応答を返せます。
+[![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zh2.svg)](https://pkg.go.dev/code.hybscloud.com/zh2)
+[![CI](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/ci.yml)
+[![Benchmarks](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zh2/actions/workflows/benchmarks.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zh2/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zh2)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-io_uring を使った通信は urex ランタイムが管理します。Linux では `code.hybscloud.com/zh2/urex` が urex の `ByteStream` と `Driver` を Go のポータブルなコアに接続します。コアは接続ごとに確保した領域で HTTP/2 のフレーム、HPACK、フロー制御を扱います。以下の例は標準の Go 1.27 以降と Linux 6.18 以降で動作し、平文 TCP を使います。
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
+
+`zh2` を使うと、urex サービスはあるリクエストの処理中でも、同じ TCP 接続でヘルスチェックに応答できます。各リクエストには `StreamRef` が渡され、ハンドラーはそのストリームに応答を書き込みます。urex クライアントも同じバインディングを使ってストリームを開き、応答を受け取れます。
+
+Linux では、`code.hybscloud.com/zh2/urex` が io_uring を使う urex ランタイムの `ByteStream` と `Driver` を、Go で書かれたポータブルなコアに接続します。コアは接続ごとに確保した領域で HTTP/2 フレーム、HPACK、フロー制御を扱います。
+
+## インストール
+
+標準の Go 1.27 以降でモジュールをインストールします。以下の実行例は Linux 6.18 以降で TCP 上の平文 HTTP/2 を使います。既定の urex リング 1 つにつき、ロック可能なメモリが 64 MiB 必要です。同じユーザーでクライアントとサーバーを同時に動かす場合は 128 MiB を確保してください。
+
+```sh
+go get code.hybscloud.com/zh2
+```
+
+単独でビルドすると、モジュールのマニフェストで指定された `urex` の公開リリースが使われます。両モジュールを同時に開発する場合は Go ワークスペースを利用できます。[モジュールの依存関係](go.mod)
 
 ## urex ミドルウェア
 
-サービスから応答があることだけを確かめるなら、ヘッダーブロックひとつで `204 No Content` を返せます。`SendHeaders` の最後の引数を `true` にすると、そのヘッダーで応答が完結します。
+このサービスにはヘルスチェック用のパスが 2 つあります。`/ping` には 1 つのヘッダーブロックで `204 No Content` を返します。`SendHeaders` の最後の引数に `true` を渡すと、そのヘッダーで応答が完結します。
 
 ```go
 pingHeaders := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -203,10 +219,8 @@ handler := binding.Middleware()(&events)
 
 ## 検証と性能
 
-単独でビルドすると、モジュールのマニフェストで指定された `urex` の公開リリースが使われます。両モジュールを同時に開発する場合は Go ワークスペースを利用できます。[モジュールの依存関係](go.mod)
+ポータブルなコアのテストには `go test -count=1 .` を使います。io_uring とループバックが利用できる Linux 6.18 以降では、`go test -race -count=1 ./...` でネイティブバインディングもテストできます。[テストコマンド](agents/verification.md)
 
-ポータブルなコアのテストには `go test -count=1 .` を使います。ネイティブテストは Linux 6.18 以降で io_uring とループバックを使って実行します。[テストコマンド](agents/verification.md)
-
-ネイティブバインディングは HTTP/2 の出力を urex が管理するバッファにコピーします。接続を開くコストと、確立済みの接続での送受信のコストは分けて測定してください。[ベンチマークとメモリ割り当ての確認](docs/performance.md)
+ベンチマークでは、HTTP/2 の一連の送受信、フレームのエンコード、ネイティブドライバーを起こして 1 回ポーリングする処理を計測します。各実行で所要時間、メモリ割り当て、ホストの情報を記録します。バインディングは出力を urex が管理するバッファにコピーします。接続の確立と確立済みの接続での処理は分けて計測してください。[ベンチマークとメモリ割り当ての確認](docs/performance.md)
 
 [urex ハンドラーを HTTP/2 に対応させる](docs/migration.md) · [開発ガイド](AGENTS.md)
