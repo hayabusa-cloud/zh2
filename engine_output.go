@@ -55,11 +55,12 @@ func (o Output) Bytes() []byte {
 	return o.conn.output[x.offset:x.n:x.n]
 }
 
-// Ready checks whether the transport may admit the prepared bytes. Insufficient
-// DATA credit or a reduced peer stream limit can return false and nil.
-// A stream reset or connection failure reports its error for withdrawn output
-// before the resume guard runs. A started field block retains its obligation
-// through the final CONTINUATION while the connection can write.
+// Ready checks whether the transport may admit the prepared bytes. It checks
+// protocol eligibility before calling the resume guard. Insufficient DATA
+// credit or a reduced peer stream limit can return false and nil. A stream
+// reset or connection failure reports its error for withdrawn output.
+// A started field block retains its obligation through the final CONTINUATION
+// while the connection can write.
 // After peer END_STREAM, an unaccepted stream WINDOW_UPDATE reports [ErrStreamClosed].
 func (o Output) Ready() (bool, error) {
 	x := o.lookup()
@@ -77,15 +78,15 @@ func (o Output) Ready() (bool, error) {
 		cmd := &c.commands[x.command]
 		var data []byte
 		if cmd.kind == FrameData {
+			if !x.accepted && x.payload > 0 &&
+				(c.sendWindow < int32(x.payload) || c.streams[x.stream].stream.SendWindow.size < int32(x.payload)) {
+				return false, nil
+			}
 			data = cmd.data[cmd.pos:]
 		}
 		if err := c.check(c.ref(x.stream), ResumeFrontier, cmd.headers, data); err != nil {
 			c.Abort(err)
 			return false, err
-		}
-		if !x.accepted && cmd.kind == FrameData && x.payload > 0 &&
-			(c.sendWindow < int32(x.payload) || c.streams[x.stream].stream.SendWindow.size < int32(x.payload)) {
-			return false, nil
 		}
 	}
 	return true, nil

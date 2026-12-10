@@ -39,7 +39,7 @@ Peer GOAWAY can likewise withdraw a request opening. After withdrawing any encod
 
 Once the transport accepts a DATA frame, it must finish writing that frame or abort the connection. Withdrawing unadmitted DATA preserves send credit. Insufficient credit keeps the command pending. A terminal error completes it. The connection reserves separate control storage and terminates if that storage is exhausted.
 
-Preparing DATA leaves both send windows unchanged. Ready rechecks the complete payload against current credit immediately before host admission; Accept charges that payload once, even across fragmented completion. Incoming WINDOW_UPDATE and SETTINGS therefore enforce the 31-bit window limit directly. A stream update overflow resets that stream; connection update or SETTINGS overflow fails the connection.
+Preparing DATA leaves both send windows unchanged. If the peer reduces credit below the prepared payload, `Ready` returns `false, nil` before calling the resume guard. Call `Discard` to let the core prepare a smaller frame or wait for credit. Once the host admits the frame, `Accept` charges the payload once, even across partial writes. Incoming WINDOW_UPDATE and SETTINGS enforce the 31-bit window limit directly. A stream update overflow resets that stream. A connection update or SETTINGS overflow fails the connection.
 
 Several loan returns can produce one connection WINDOW_UPDATE, or separate increments if output is serviced between returns. Each received increment authorizes that many additional DATA bytes. Applications that depend on knowing when a particular group of returns has finished need an ordered application observation, such as a response issued after the group. [RFC 9113 §6.9](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9)
 

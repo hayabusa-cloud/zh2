@@ -6,6 +6,7 @@ package zh2_test
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -161,6 +162,86 @@ func TestDataAdmissionAndPrefix(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDataResumeGuardWaitsForCredit(t *testing.T) {
+	const payload = "abcde"
+	for _, credit := range []byte{0, 2} {
+		t.Run(fmt.Sprintf("credit=%d", credit), func(t *testing.T) {
+			var allow bool
+			var checks int
+			c := core(t, zh2.ClientRole, zh2.Options{Check: func(e zh2.Event) error {
+				if e.Frontier == zh2.ResumeFrontier && len(e.Data) > 0 {
+					checks++
+					if !allow {
+						return errors.New("DATA resume denied")
+					}
+				}
+				return nil
+			}})
+			if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+				t.Fatal(err)
+			}
+			s, headers, err := c.Request(requestFields, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			if err := headers.Return(); err != nil {
+				t.Fatal(err)
+			}
+			body, err := s.SendData([]byte(payload), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held, err := c.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			setting := zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsInitialWindowSize, Value: uint32(credit)}})
+			if err := input(t, c, wire(zh2.FrameSettings, 0, 0, setting)); err != nil {
+				t.Fatal(err)
+			}
+			if ready, err := held.Ready(); ready || err != nil {
+				t.Fatalf("DATA exceeds window: ready=%t err=%v connection=%v", ready, err, c.Err())
+			}
+			if err := held.Discard(); err != nil {
+				t.Fatal(err)
+			}
+			if r, ok := body.Observe(); !ok || r != (zh2.Result{Released: true}) || checks != 0 {
+				t.Fatalf("discarded preparation: ticket=%+v valid=%t guard calls=%d", r, ok, checks)
+			}
+
+			allow = true
+			frames := outputs(t, c)
+			if len(frames) == 0 || frames[0].Type != zh2.FrameSettings || !frames[0].HasFlag(zh2.FlagACK) {
+				t.Fatalf("missing SETTINGS acknowledgement: %+v", frames)
+			}
+			frames = frames[1:]
+			if credit == 0 {
+				if len(frames) != 0 {
+					t.Fatalf("sent DATA with zero credit: %+v", frames)
+				}
+			} else if len(frames) != 1 || frames[0].Type != zh2.FrameData || frames[0].Flags != 0 || string(frames[0].Payload) != payload[:credit] {
+				t.Fatalf("DATA under reduced window: %+v", frames)
+			}
+			if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, s.ID(), []byte{0, 0, 0, byte(len(payload)) - credit})); err != nil {
+				t.Fatal(err)
+			}
+			tail := outputs(t, c)
+			if len(tail) != 1 || tail[0].Type != zh2.FrameData || tail[0].Flags != zh2.FlagEndStream || string(tail[0].Payload) != payload[credit:] {
+				t.Fatalf("DATA after WINDOW_UPDATE: %+v", tail)
+			}
+			n := len(frames) + len(tail)
+			want := zh2.Result{Done: true, Released: true, Written: len(payload), WireWritten: len(payload) + 9*n}
+			if r, ok := body.Observe(); !ok || r != want || checks != n {
+				t.Fatalf("completed DATA: ticket=%+v valid=%t guard calls=%d", r, ok, checks)
+			}
+			if err := body.Return(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
