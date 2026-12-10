@@ -101,7 +101,7 @@ type Binding struct {
 	policy   urex.RuntimePolicy
 	check    func(urex.Endpoint, urex.Frontier) error
 	runtime  *urex.Runtime
-	conns    []connection
+	conns    []connection // Through the last occupied slot. The tail is provisioned for reuse.
 	reject   []urex.Endpoint
 	rejectN  int
 	children []any
@@ -147,6 +147,7 @@ func New(o Options) (*Binding, error) {
 		}
 		b.conns[i].input.buf = make([]byte, o.InputBytes)
 	}
+	b.conns = b.conns[:0]
 	if b.policy == nil {
 		p, e := urex.NewPolicy(urex.PolicyOptions[struct{}]{Residents: o.Residents,
 			Inbound: o.Residents, Outbound: o.Residents, Reservations: o.Residents * 16,
@@ -253,8 +254,9 @@ func (b *Binding) find(e urex.Endpoint) *connection {
 }
 
 func (b *Binding) open(e urex.Endpoint, a urex.Admission) {
-	for i := range b.conns {
-		c := &b.conns[i]
+	slots := b.conns[:cap(b.conns)]
+	for i := range slots {
+		c := &slots[i]
 		if c.used {
 			continue
 		}
@@ -267,6 +269,9 @@ func (b *Binding) open(e urex.Endpoint, a urex.Admission) {
 		}
 		core, input := c.core, inputBacklog{buf: c.input.buf}
 		*c = connection{core: core, input: input, used: true, endpoint: e, conn: a.Conn}
+		if i >= len(b.conns) {
+			b.conns = b.conns[:i+1]
+		}
 		b.Wake()
 		return
 	}

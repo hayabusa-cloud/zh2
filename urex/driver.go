@@ -47,7 +47,7 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 		b.reject[i] = urex.Endpoint{}
 	}
 	b.rejectN = 0
-	for i := range b.conns {
+	for i := 0; i < len(b.conns); i++ {
 		c := &b.conns[i]
 		if !c.used {
 			continue
@@ -106,6 +106,11 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			c.core.NotifyClosed()
 			if c.core.Retired() && c.receipt == (urex.Receipt{}) {
 				c.used = false
+				end := len(b.conns)
+				for end > 0 && !b.conns[end-1].used {
+					end--
+				}
+				b.conns = b.conns[:end]
 			}
 		}
 		if c.used {

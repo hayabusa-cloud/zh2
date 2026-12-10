@@ -30,7 +30,7 @@ func native(t *testing.T, core zh2.Options) (*urex.Runtime, *h2urex.Binding) {
 	return nativeWith(t, h2urex.Options{Residents: 2, Quantum: 2, Core: core}, nil)
 }
 
-func nativeWith(t *testing.T, opts h2urex.Options, mount func(urex.Middleware) urex.Handler) (*urex.Runtime, *h2urex.Binding) {
+func nativeWith(t testing.TB, opts h2urex.Options, mount func(urex.Middleware) urex.Handler, ringOptions ...func(*uring.Options)) (*urex.Runtime, *h2urex.Binding) {
 	t.Helper()
 	b, err := h2urex.New(opts)
 	if err != nil {
@@ -41,6 +41,7 @@ func nativeWith(t *testing.T, opts h2urex.Options, mount func(urex.Middleware) u
 		t.Fatal(err)
 	}
 	o.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
+	o.Options = append(o.Options, ringOptions...)
 	if mount == nil {
 		mount = func(bind urex.Middleware) urex.Handler { return bind(urex.NoopHandler{}) }
 	}
@@ -339,7 +340,7 @@ func TestNativeProvisionedSendAllocations(t *testing.T) {
 	}
 }
 
-func poll(t *testing.T, rt *urex.Runtime, done func() bool) {
+func poll(t testing.TB, rt *urex.Runtime, done func() bool) {
 	t.Helper()
 	due := time.Now().Add(5 * time.Second)
 	var backoff iox.Backoff
@@ -359,7 +360,7 @@ func poll(t *testing.T, rt *urex.Runtime, done func() bool) {
 	}
 }
 
-func listen(t *testing.T, rt *urex.Runtime) string {
+func listen(t testing.TB, rt *urex.Runtime) string {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

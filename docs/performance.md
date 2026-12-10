@@ -52,9 +52,12 @@ Build locally with standard Go 1.27 or later, then run the executable on Linux 6
 go test -c -o /tmp/zh2-native.test ./urex
 # On the target Linux host:
 ./zh2-native.test -test.timeout=120s -test.run '^TestNativeProvisionedSendAllocations$' -test.v
+./zh2-native.test -test.timeout=120s -test.run '^$' -test.bench '^BenchmarkNativeResidentWake$' -test.benchtime=200ms -test.benchmem -test.count=10
 ```
 
 This allocation check includes first-use and reused command admission, native draft/record transfer, receipt handling and command completion after provisioning. It is not a throughput or tail-latency benchmark. Measure full applications against equivalent direct implementations on the same runtime, including identical ownership, copied bytes, flow control, scheduling and failure behavior.
+
+NativeResidentWake measures one binding wake and one runtime poll. It covers an empty binding, a full binding and a 256-slot binding with one connection left after a burst of 16. The binding scans through its highest occupied slot. A closed connection with a retained DATA loan, command ticket or native receipt still occupies its slot, and service visits any holes below it. The surrounding urex poll also contributes to the measured time.
 
 ## Compiler and cost boundaries
 
