@@ -477,6 +477,48 @@ func TestClientResetIdleUsesTransportAdmittedOpening(t *testing.T) {
 	}
 }
 
+func TestResponseStatusPresenceIsUnique(t *testing.T) {
+	duplicate := []zh2.Header{{Name: ":status"}, {Name: ":status", Value: "200"}}
+	t.Run("server-admission", func(t *testing.T) {
+		var stream zh2.StreamRef
+		server := rawServer(t, zh2.Options{OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s }})
+		if err := input(t, server, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.SendHeaders(duplicate, false); err != zh2.ErrHeaders {
+			t.Fatalf("duplicate response status admitted: %v", err)
+		}
+	})
+	t.Run("peer-input", func(t *testing.T) {
+		var resets int
+		client := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t), OnReset: func(zh2.StreamRef, uint32) { resets++ }})
+		if err := input(t, client, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+			t.Fatal(err)
+		}
+		outputs(t, client)
+		stream, _, err := client.Request(requestFields, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := client.NextOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		if err := input(t, client, fieldsWire(stream.ID(), zh2.FlagEndHeaders, duplicate)); err != nil {
+			t.Fatalf("malformed response input: %v", err)
+		}
+		if resets != 1 || client.Err() != nil {
+			t.Fatalf("stream resets=%d parent=%v", resets, client.Err())
+		}
+		if err := out.Advance(len(out.Bytes()), nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestLocalResetAtOpeningAdmission(t *testing.T) {
 	marker := zh2.Header{Name: "x-revision", Value: "one"}
 	fields := append(append([]zh2.Header(nil), requestFields...), marker)

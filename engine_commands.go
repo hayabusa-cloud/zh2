@@ -350,16 +350,16 @@ func responseForbidsTrailers(status int) bool {
 
 func (s *streamSlot) validateResponse(headers []Header, role Role) (int, int64, error) {
 	status, regular := "", false
-	hasLength := false
+	statusSeen, hasLength := false, false
 	for _, h := range headers {
 		if !validHTTP2FieldName(h.Name) || !validHTTP2FieldValue(h.Value) || invalidConnectionSpecificField(h.Name, h.Value, false) {
 			return 0, -1, ErrHeaders
 		}
 		if h.Name[0] == ':' {
-			if regular || h.Name != ":status" || status != "" {
+			if regular || h.Name != ":status" || statusSeen {
 				return 0, -1, ErrHeaders
 			}
-			status = h.Value
+			status, statusSeen = h.Value, true
 		} else {
 			regular = true
 			if h.Name == "content-length" {
