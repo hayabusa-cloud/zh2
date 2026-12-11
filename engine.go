@@ -111,7 +111,8 @@ type Conn struct {
 	loans                          []dataSlot
 	peer                           ConnSettings
 	lastPeer, lastAdmittedPeer     uint32 // highest peer opening seen and highest assigned a stream slot
-	nextLocal, lastGoAway          uint32
+	nextLocal, lastLocalOpened     uint32 // next client ID and highest transport-admitted client opening
+	lastGoAway                     uint32
 	sendWindow, recvWindow, credit int32
 	input, output                  []byte
 	recvBlock, sendBlock           []byte
@@ -216,7 +217,7 @@ func (c *Conn) Start() error {
 	c.peer = DefaultConnSettings()
 	c.peer.MaxConcurrentStreams = ^uint32(0)
 	c.sendWindow, c.recvWindow = DefaultInitialWindowSize, DefaultInitialWindowSize
-	c.nextLocal, c.lastGoAway = 1, 0x7fffffff
+	c.nextLocal, c.lastLocalOpened, c.lastGoAway = 1, 0, 0x7fffffff
 	c.settings, c.settingsOutstanding = true, true
 	c.preface = c.role == ClientRole
 	if c.outputEnded {

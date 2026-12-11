@@ -299,7 +299,7 @@ func (c *Conn) idle(id uint32) bool {
 		return true
 	}
 	if c.role == ClientRole {
-		return id >= c.nextLocal
+		return id > c.lastLocalOpened
 	}
 	return id > c.lastPeer
 }

@@ -386,6 +386,97 @@ func TestCoreResetBeforeOpeningEmitsNoIdleReset(t *testing.T) {
 	}
 }
 
+func TestClientResetIdleUsesTransportAdmittedOpening(t *testing.T) {
+	for _, mode := range []string{"queued", "prepared", "accepted"} {
+		t.Run(mode, func(t *testing.T) {
+			opts := zh2.Options{}
+			if mode == "accepted" {
+				opts.HeaderBytes, opts.HeaderBlockBytes = 32768, 65536
+			}
+			c := core(t, zh2.ClientRole, opts)
+			if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			skipped, ticket, err := c.Request(requestFields, false)
+			if err != nil || skipped.ID() != 1 {
+				t.Fatalf("first request: stream=%d err=%v", skipped.ID(), err)
+			}
+			if err := skipped.Reset(zh2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range outputs(t, c) {
+				if f.StreamID != 0 {
+					t.Fatalf("unopened request emitted stream frame: %+v", f)
+				}
+			}
+			if err := ticket.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if skipped.Valid() {
+				t.Fatal("canceled opening still occupies its stream slot")
+			}
+
+			var higher zh2.StreamRef
+			var higherTicket zh2.Ticket
+			var out zh2.Output
+			if mode != "queued" {
+				fields := requestFields
+				if mode == "accepted" {
+					fields = append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "x-large", Value: string(bytes.Repeat([]byte{'x'}, 20000))})
+				}
+				higher, higherTicket, err = c.Request(fields, false)
+				if err != nil || higher.ID() != 3 {
+					t.Fatalf("higher request: stream=%d err=%v", higher.ID(), err)
+				}
+				out, err = c.NextOutput()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ready, err := out.Ready(); err != nil || !ready {
+					t.Fatalf("higher opening ready=%t err=%v", ready, err)
+				}
+				if mode == "accepted" {
+					frame, _, err := zh2.ParseFrame(out.Bytes())
+					if err != nil || frame.Type != zh2.FrameHeaders || frame.HasFlag(zh2.FlagEndHeaders) {
+						t.Fatalf("expected opening HEADERS before CONTINUATION: frame=%+v err=%v", frame, err)
+					}
+					if err := out.Accept(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			err = input(t, c, wire(zh2.FrameRSTStream, 0, 1, []byte{0, 0, 0, 8}))
+			if mode == "accepted" {
+				if err != nil || c.Err() != nil {
+					t.Fatalf("reset on implicitly closed stream: input=%v parent=%v", err, c.Err())
+				}
+			} else if err != zh2.ErrProtocolError || c.Err() != zh2.ErrProtocolError {
+				t.Fatalf("reset on %s opening: input=%v parent=%v", mode, err, c.Err())
+			}
+			if mode == "prepared" {
+				if err := out.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			} else if mode == "accepted" {
+				if err := higher.Reset(zh2.ErrCodeCancel); err != nil {
+					t.Fatal(err)
+				}
+				if err := out.Advance(len(out.Bytes()), nil); err != nil {
+					t.Fatal(err)
+				}
+				outputs(t, c)
+			}
+			if mode != "queued" {
+				if err := higherTicket.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestLocalResetAtOpeningAdmission(t *testing.T) {
 	marker := zh2.Header{Name: "x-revision", Value: "one"}
 	fields := append(append([]zh2.Header(nil), requestFields...), marker)

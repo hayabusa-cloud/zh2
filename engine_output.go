@@ -210,6 +210,9 @@ func (o Output) Accept() error {
 			o.conn.sendWindow -= int32(x.payload)
 			s.stream.SendWindow.size -= int32(x.payload)
 		} else {
+			if o.conn.role == ClientRole && !s.localOpened && o.conn.commands[x.command].kind == FrameHeaders && s.stream.ID > o.conn.lastLocalOpened {
+				o.conn.lastLocalOpened = s.stream.ID
+			}
 			s.localOpened = true
 		}
 		// The flag belongs to this frame, even when a command spans several.
