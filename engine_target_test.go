@@ -24,6 +24,8 @@ func TestRequestAuthorityByRole(t *testing.T) {
 		{"empty pseudo with host", "http", []zh2.Header{{Name: ":authority"}, {Name: "host", Value: "example.test"}}, false, false},
 		{"scheme without authority", "urn", nil, true, true},
 		{"empty pseudo without authority", "urn", []zh2.Header{{Name: ":authority"}}, false, true},
+		{"malformed authority without Host", "coap", []zh2.Header{{Name: ":authority", Value: "sensor.test:abc"}}, false, false},
+		{"CoAP authority without Host", "CoAP", []zh2.Header{{Name: ":authority", Value: "a%62.test:05683"}}, true, true},
 		{"CoAP default", "CoAP", []zh2.Header{{Name: ":authority", Value: "a%62.test:05683"}, {Name: "host", Value: "AB.test"}}, true, true},
 		{"secure CoAP default", "coaps", []zh2.Header{{Name: ":authority", Value: "example.test"}, {Name: "host", Value: "example.test:5684"}}, true, true},
 		{"WebSocket default", "ws", []zh2.Header{{Name: ":authority", Value: "example.test"}, {Name: "host", Value: "example.test:80"}}, true, true},

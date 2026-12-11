@@ -401,27 +401,29 @@ func validateTarget(headers []Header, role Role) error {
 		}
 		return nil
 	}
-	// Other schemes can be authority-free. Host, when supplied, must
-	// still agree with the target. Compare all its occurrences.
-	for _, h := range headers {
-		if h.Name != "host" || authority == "" && h.Value == "" {
-			continue
-		}
-		var port string
-		switch {
-		case strings.EqualFold(scheme, "coap"):
-			port = "5683"
-		case strings.EqualFold(scheme, "coaps"):
-			port = "5684"
-		case strings.EqualFold(scheme, "ws"):
-			port = "80"
-		case strings.EqualFold(scheme, "wss"):
-			port = "443"
-		}
+	// Other schemes can be authority-free. Validate a supplied authority
+	// independently; validAuthority also compares every Host occurrence.
+	var port string
+	switch {
+	case strings.EqualFold(scheme, "coap"):
+		port = "5683"
+	case strings.EqualFold(scheme, "coaps"):
+		port = "5684"
+	case strings.EqualFold(scheme, "ws"):
+		port = "80"
+	case strings.EqualFold(scheme, "wss"):
+		port = "443"
+	}
+	if authority != "" {
 		if !validAuthority(headers, authority, port, false) {
 			return ErrProtocolError
 		}
-		break
+	} else {
+		for _, h := range headers {
+			if h.Name == "host" && h.Value != "" {
+				return ErrProtocolError
+			}
+		}
 	}
 	return nil
 }
