@@ -23,6 +23,7 @@ import (
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zh2"
+	"code.hybscloud.com/zh2/route"
 	h2urex "code.hybscloud.com/zh2/urex"
 )
 
@@ -396,10 +397,18 @@ func returnTicket(t *testing.T) func(zh2.Ticket) {
 }
 
 func TestNativeServerIndependentHTTP2(t *testing.T) {
+	const path = "/native%2Fhealth?check=a+b"
+	var addr string
 	var requests, closed int
 	rt, _ := native(t, zh2.Options{OnComplete: returnTicket(t), OnClose: func(*zh2.Conn, error) { closed++ },
 		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, end bool) {
 			requests++
+			target, ok := route.Opening(fields)
+			authority, source := target.Authority()
+			if !ok || target.Form() != route.Path || target.Method() != "GET" || target.Scheme() != "http" ||
+				source != route.PseudoAuthority || authority != addr || target.RawPath() != path {
+				t.Errorf("unexpected request fields %v", fields)
+			}
 			if !end {
 				t.Error("GET request did not end")
 			}
@@ -410,7 +419,7 @@ func TestNativeServerIndependentHTTP2(t *testing.T) {
 				t.Error(err)
 			}
 		}})
-	addr := listen(t, rt)
+	addr = listen(t, rt)
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{Protocols: protocols}
@@ -423,7 +432,7 @@ func TestNativeServerIndependentHTTP2(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		res, err := client.Get("http://" + addr + "/native")
+		res, err := client.Get("http://" + addr + path)
 		if err != nil {
 			done <- result{err: err}
 			return

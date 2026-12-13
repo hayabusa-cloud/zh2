@@ -53,7 +53,7 @@ jobs:
           fi
           if [[ "$COVERAGE" == true ]]; then
             mkdir "$bundle/coverage"
-            go test -mod=readonly -covermode=atomic -coverpkg=./... -c -o "$bundle/coverage/" . ./urex
+            go test -mod=readonly -covermode=atomic -coverpkg=./... -c -o "$bundle/coverage/" . ./route ./urex
           fi
           go version > "$bundle/compiler.txt"
           echo "$GITHUB_SHA" >> "$bundle/compiler.txt"
@@ -115,19 +115,21 @@ jobs:
           }
           for mode in normal race; do
             test -x "$mode/zh2.test"
+            test -x "$mode/route.test"
             test -x "$mode/urex.test"
             for binary in "$mode"/*.test; do
               run_suite "$binary" "$REPORT/$mode-$(basename "$binary" .test).log"
             done
           done
           if [[ "$COVERAGE" == true ]]; then
-            for package in zh2 urex; do
+            for package in zh2 route urex; do
               run_suite "coverage/$package.test" "$REPORT/coverage-$package.log" "-test.coverprofile=$REPORT/$package.out"
             done
             grep -Eq '^code\.hybscloud\.com/zh2/[^/]+\.go:' "$REPORT/zh2.out"
+            grep -Eq '^code\.hybscloud\.com/zh2/route/[^/]+\.go:' "$REPORT/route.out"
             grep -Eq '^code\.hybscloud\.com/zh2/urex/[^/]+\.go:' "$REPORT/urex.out"
           fi
-      - name: Measure HTTP/2 exchange, frame encoding and native wake
+      - name: Measure HTTP/2 exchange, routing, frame encoding and native service
         if: inputs.benchmarks
         working-directory: *bundle-dir
         env:
@@ -137,6 +139,7 @@ jobs:
           echo "GOMAXPROCS=$GOMAXPROCS" >> "$REPORT/environment.txt"
           flags=(-test.run '^$' -test.cpu=1 -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s)
           normal/zh2.test "${flags[@]}" -test.bench '^(BenchmarkCoreExchange|BenchmarkFrameEncodeDirect)$' | tee "$REPORT/core.txt"
+          normal/route.test "${flags[@]}" -test.bench '^BenchmarkOpening$' | tee "$REPORT/route.txt"
           normal/urex.test "${flags[@]}" -test.bench '^BenchmarkNativeResidentWake$' | tee "$REPORT/native.txt"
 
           summary="$REPORT/summary.md"
@@ -144,6 +147,7 @@ jobs:
           printf '\n| Workload | ns/op | B/op | allocs/op |\n|---|---:|---:|---:|\n' >> "$summary"
           cases=(
             BenchmarkCoreExchange BenchmarkFrameEncodeDirect/{codec,direct}
+            BenchmarkOpening/{hit,miss,host}/{direct,opening}
             BenchmarkNativeResidentWake/residents=1/peak=0/live=0
             BenchmarkNativeResidentWake/residents=1/peak=1/live=1
             BenchmarkNativeResidentWake/residents=256/peak=0/live=0
@@ -161,7 +165,7 @@ jobs:
                   print "Incomplete benchmark samples for " bench > "/dev/stderr"; exit 1
                 }
                 printf "| `%s` | %.2f | %.2f | %.2f |\n", bench, sum["ns/op"]/10, sum["B/op"]/10, sum["allocs/op"]/10
-              }' "$REPORT/core.txt" "$REPORT/native.txt" >> "$summary"
+              }' "$REPORT/core.txt" "$REPORT/route.txt" "$REPORT/native.txt" >> "$summary"
           done
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

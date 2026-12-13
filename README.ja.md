@@ -14,7 +14,7 @@ Linux では、`code.hybscloud.com/zh2/urex` が io_uring を使う urex ラン�
 
 ## インストール
 
-標準の Go 1.27 以降でモジュールをインストールします。以下の実行例は Linux 6.18 以降で TCP 上の平文 HTTP/2 を使います。既定の urex リング 1 つにつき、ロック可能なメモリが 64 MiB 必要です。同じユーザーでクライアントとサーバーを同時に動かす場合は 128 MiB を確保してください。
+標準の Go 1.27 以降でモジュールをインストールします。以下の実行例は Linux 6.18 以降で TCP 上の平文 HTTP/2 を使います。既定では urex のリングごとに 64 MiB のバッファを登録します。同じユーザーで両方の例を実行する場合は、ロック可能なメモリを 128 MiB 確保し、終了処理中のリングの分も見込んでください。[テスト用にメモリを減らす設定](docs/native.md#registered-buffers)
 
 ```sh
 go get code.hybscloud.com/zh2
@@ -55,7 +55,7 @@ health := func(s zh2.StreamRef, headOnly bool) error {
 
 ### サーバーの設定
 
-同じセットアップ関数の中で `ping` と `health` を定義し、`OnHeaders` でリクエストを振り分けます。HTTP/2 のトレーラーもこのコールバックに届くため、`:method` があるときだけ応答します。
+同じセットアップ関数で `ping` と `health` を定義します。`strings` と [`code.hybscloud.com/zh2/route`](route) をインポートし、`OnHeaders` でハンドラーを選びます。トレーラーを受信したときも `OnHeaders` が呼ばれますが、`route.Opening` はトレーラーを読み飛ばします。この例では `/healthz` と `/healthz?live` を同じハンドラーで処理します。リクエストの各フィールドを参照できるのはコールバックの実行中だけです。
 
 ```go
 notFound := []zh2.Header{{Name: ":status", Value: "404"}}
@@ -65,21 +65,15 @@ methodNotAllowed := []zh2.Header{
 }
 server := zh2.Options{
 	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-		var method, path string
-		for _, field := range fields {
-			switch field.Name {
-			case ":method":
-				method = field.Value
-			case ":path":
-				path = field.Value
-			}
-		}
-		if method == "" {
+		target, ok := route.Opening(fields)
+		if !ok {
 			return
 		}
+		method := target.Method()
+		path, _, _ := strings.Cut(target.RawPath(), "?")
 		var err error
 		switch {
-		case path != "/ping" && path != "/healthz":
+		case target.Form() != route.Path || (path != "/ping" && path != "/healthz"):
 			_, err = s.SendHeaders(notFound, true)
 		case method != "GET" && method != "HEAD":
 			_, err = s.SendHeaders(methodNotAllowed, true)

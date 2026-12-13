@@ -14,6 +14,6 @@ Prefer bounded buffers allocated at setup. Check allocations on first use and re
 
 ## Checks
 
-Run `go test -count=1 .` for the core, including fragmented exchanges. On Linux 6.18+ with io_uring and loopback, run `go test -race -count=1 ./...` for both packages. [Test commands](agents/verification.md)
+Run `go test -count=1 . ./route` for the portable packages, including fragmented exchanges. On Linux 6.18+ with io_uring and loopback, run `go test -race -count=1 ./...` for the full stack. [Test commands](agents/verification.md)
 
 [Connection invariants](agents/README.md) · [Core API](docs/core.md) · [Native binding](docs/native.md)

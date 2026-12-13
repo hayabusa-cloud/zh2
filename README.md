@@ -14,7 +14,7 @@ On Linux, `code.hybscloud.com/zh2/urex` connects the runtime’s io_uring-backed
 
 ## Installation
 
-Install the module with standard Go 1.27 or later. The native examples use cleartext HTTP/2 over TCP on Linux 6.18 or later. Allow 64 MiB of locked memory per default urex ring, or 128 MiB when the client and server run under the same account.
+Install the module with standard Go 1.27 or later. The native examples use cleartext HTTP/2 over TCP on Linux 6.18 or later. Each default urex ring registers 64 MiB of buffers. Allow 128 MiB of locked memory to run both examples under one account, plus room for any rings still closing. [Smaller test configuration](docs/native.md#registered-buffers)
 
 ```sh
 go get code.hybscloud.com/zh2
@@ -55,7 +55,7 @@ health := func(s zh2.StreamRef, headOnly bool) error {
 
 ### Setup
 
-Define `ping` and `health` in the same setup function, then route requests to them in `OnHeaders`. HTTP/2 also delivers trailers to this callback. Looking for `:method` makes the handler reply just once per request.
+Define `ping` and `health` in the same setup function. Import `strings` and [`code.hybscloud.com/zh2/route`](route) to select a handler in `OnHeaders`. The server calls it again for trailers, which `route.Opening` skips. Both `/healthz` and `/healthz?live` reach the same handler here. The target borrows its fields until the callback returns.
 
 ```go
 notFound := []zh2.Header{{Name: ":status", Value: "404"}}
@@ -65,21 +65,15 @@ methodNotAllowed := []zh2.Header{
 }
 server := zh2.Options{
 	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-		var method, path string
-		for _, field := range fields {
-			switch field.Name {
-			case ":method":
-				method = field.Value
-			case ":path":
-				path = field.Value
-			}
-		}
-		if method == "" {
+		target, ok := route.Opening(fields)
+		if !ok {
 			return
 		}
+		method := target.Method()
+		path, _, _ := strings.Cut(target.RawPath(), "?")
 		var err error
 		switch {
-		case path != "/ping" && path != "/healthz":
+		case target.Form() != route.Path || (path != "/ping" && path != "/healthz"):
 			_, err = s.SendHeaders(notFound, true)
 		case method != "GET" && method != "HEAD":
 			_, err = s.SendHeaders(methodNotAllowed, true)

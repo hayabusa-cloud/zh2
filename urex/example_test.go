@@ -9,20 +9,25 @@ package urex_test
 import (
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
+	"code.hybscloud.com/zh2/route"
 	h2urex "code.hybscloud.com/zh2/urex"
 )
 
 func ExampleBinding_server() {
-	response := []zh2.Header{{Name: ":status", Value: "204"}}
+	pong := []zh2.Header{{Name: ":status", Value: "204"}}
+	miss := []zh2.Header{{Name: ":status", Value: "404"}}
 	binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, end bool) {
-			for _, field := range fields {
-				if field.Name == ":method" { // Initial request fields, not trailers.
-					if _, err := s.SendHeaders(response, true); err != nil {
-						_ = s.Reset(zh2.ErrCodeInternalError)
-					}
-					return
-				}
+		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
+			target, ok := route.Opening(fields)
+			if !ok {
+				return
+			}
+			response := miss
+			if target.Method() == "GET" && target.RawPath() == "/ping" {
+				response = pong
+			}
+			if _, err := s.SendHeaders(response, true); err != nil {
+				_ = s.Reset(zh2.ErrCodeInternalError)
 			}
 		},
 		OnComplete: func(ticket zh2.Ticket) { _ = ticket.Return() },

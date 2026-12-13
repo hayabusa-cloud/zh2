@@ -14,7 +14,7 @@
 
 ## 安装
 
-使用标准 Go 1.27 或更高版本安装模块。原生示例在 Linux 6.18 或更高版本上运行，通过 TCP 使用明文 HTTP/2。默认配置的每个 urex 环需要 64 MiB 可锁定内存。用同一账号同时运行客户端和服务端时，请预留 128 MiB。
+使用标准 Go 1.27 或更高版本安装模块。原生示例在 Linux 6.18 或更高版本上运行，通过 TCP 使用明文 HTTP/2。每个 urex 环默认注册 64 MiB 的缓冲区。用同一账号同时运行这两个示例时，请预留 128 MiB 可锁定内存，并为尚未完成清理的环留出余量。[减小测试用的缓冲区](docs/native.md#registered-buffers)
 
 ```sh
 go get code.hybscloud.com/zh2
@@ -55,7 +55,7 @@ health := func(s zh2.StreamRef, headOnly bool) error {
 
 ### 配置服务端
 
-在同一个配置函数里定义 `ping` 和 `health`，然后在 `OnHeaders` 中按路径分派请求。HTTP/2 的尾部字段也会触发这个回调，先找 `:method` 就能保证一个请求只回复一次。
+在同一个配置函数里定义 `ping` 和 `health`，导入 `strings` 和 [`code.hybscloud.com/zh2/route`](route)，在 `OnHeaders` 中选择处理函数。收到尾部字段时，服务器也会调用 `OnHeaders`，`route.Opening` 会跳过这些字段。这里，`/healthz` 和 `/healthz?live` 由同一个函数处理。请求字段只在回调期间有效。
 
 ```go
 notFound := []zh2.Header{{Name: ":status", Value: "404"}}
@@ -65,21 +65,15 @@ methodNotAllowed := []zh2.Header{
 }
 server := zh2.Options{
 	OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-		var method, path string
-		for _, field := range fields {
-			switch field.Name {
-			case ":method":
-				method = field.Value
-			case ":path":
-				path = field.Value
-			}
-		}
-		if method == "" {
+		target, ok := route.Opening(fields)
+		if !ok {
 			return
 		}
+		method := target.Method()
+		path, _, _ := strings.Cut(target.RawPath(), "?")
 		var err error
 		switch {
-		case path != "/ping" && path != "/healthz":
+		case target.Form() != route.Path || (path != "/ping" && path != "/healthz"):
 			_, err = s.SendHeaders(notFound, true)
 		case method != "GET" && method != "HEAD":
 			_, err = s.SendHeaders(methodNotAllowed, true)

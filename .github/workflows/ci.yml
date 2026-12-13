@@ -35,12 +35,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-      - name: Test the core and cross-build its portable targets
+      - name: Test and cross-build the core and request routing
         run: |
           go version
-          go test -mod=readonly -timeout 120s -count=1 .
-          GOOS=windows GOARCH=amd64 go build -mod=readonly .
-          GOOS=darwin GOARCH=arm64 go build -mod=readonly .
+          go test -mod=readonly -timeout 120s -count=1 . ./route
+          GOOS=windows GOARCH=amd64 go build -mod=readonly . ./route
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly . ./route
       - name: Check formatting, modules and native build targets
         if: matrix.go-version == '1.27.x'
         run: |
@@ -49,9 +49,9 @@ jobs:
           go mod tidy -diff
           go mod verify
           go vet -mod=readonly ./...
-          deps=$(go list -mod=readonly -deps .)
+          deps=$(go list -mod=readonly -deps . ./route)
           if grep -Eq '^code\.hybscloud\.com/(urex|uring)(/|$)' <<< "$deps"; then
-            echo 'The portable core imports the Linux runtime.' >&2
+            echo 'A portable package imports the Linux runtime.' >&2
             exit 1
           fi
           for arch in amd64 arm64 riscv64 loong64; do
@@ -73,7 +73,7 @@ jobs:
       coverage: ${{ matrix.runner == 'ubuntu-latest' && matrix.go-version == '1.27.x' }}
 
   coverage:
-    name: Publish core and native coverage
+    name: Publish test coverage
     needs: [portable, native]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -92,6 +92,6 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           use_oidc: true
-          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/urex.out
+          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/route.out,${{ runner.temp }}/zh2-results/urex.out
           disable_search: true
           fail_ci_if_error: true

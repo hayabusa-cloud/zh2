@@ -10,6 +10,18 @@ If the opening bytes differ from `ClientPreface`, the server aborts its HTTP/2 c
 
 ByteStream OnData, OnReceipt and OnEnd belong to the native owner. On a started connection with an empty backlog, the binding parses borrowed input directly. It copies any unread bytes before the callback returns. Each driver turn feeds the core one contiguous span from the backlog, up to the configured frame quantum. A wrap keeps the driver ready for the next span. EOF reaches the core after all queued bytes. Header and DATA observations use the core callbacks, so ordinary Handler DATA filters are not protocol guards. Use Core.Check for stream policy.
 
+## Registered buffers
+
+Connections on the same runtime share one ring. By default, urex registers 512 buffers of 128 KiB each when `NewRuntime` creates the ring. On Linux, other rings under the same account can count against the locked memory limit. The kernel can still be releasing buffers after `Shutdown` returns. Leave room for that overlap when restarting a service.
+
+For a small loopback test, import `code.hybscloud.com/uring` and add this option after `Configure` and before `NewRuntime`. It registers two buffers (256 KiB total) and leaves the ring entry count unchanged.
+
+```go
+options.Options = append(options.Options, func(o *uring.Options) {
+	o.LockedBufferMem = 256 << 10
+})
+```
+
 ## Policy and scheduling
 
 A default Policy is provisioned with matching resident and resource capacity. Transport acquisition, input and sends use the urex policy. The driver checks `ResumeFrontier` when it resumes. If you supply Policy and Check, the binding also calls Check before parsing a borrowed input span. A refusal stops that parser quantum before it can deliver headers or DATA. If returning custom capacity can unblock the binding, arrange for it to call Wake.
@@ -29,6 +41,16 @@ Each successful `TrySend` transfers one sealed record to urex and returns a nati
 If the resume policy stops an accepted record, the command ticket reports the connection's cause once the host releases the record. Its final counts include bytes confirmed after the stop. An ordinary endpoint abort reports `urex.ErrClosed` on the stopped record.
 
 For a deferred client request, save the `urex.Endpoint` returned by `binding.Endpoint(core)` in `OnReady`. Later, on the same owner, call `binding.Request(endpoint, headers, end)`. A missing or retired attachment returns `zh2.ErrStale` with an empty stream and ticket. A live client with no command capacity returns `iox.ErrWouldBlock`. After admission, keep the returned stream and ticket. The owner can reuse the underlying core address for the next connection.
+
+## Routing a server request
+
+Call [`route.Opening`](../route) on the server's initial headers. It returns false for trailers. A binding can serve both roles, so check `s.Connection().Role() == zh2.ServerRole` first if it also opens outbound connections. The target and its strings borrow the callback's storage. Keep the operation you selected and copy only the arguments you need later.
+
+Use `target.Form()` to distinguish a path, `OPTIONS *`, CONNECT to an authority, and Extended CONNECT with a protocol. `target.Authority()` reports the destination and whether it came from `:authority`, from `host`, or from neither. Choose the site for each opening. Have your service authenticate the caller and check permission before invoking the selected operation. `strings.Cut(target.RawPath(), "?")` splits off the query and preserves escaped separators, repeated slashes and an empty query.
+
+The [one-slot server test](../urex/route_test.go) runs the same GET directly and through a guarded session. A HEAD on another stream has taken the only command slot. After its ticket returns, the application driver can send the GET headers. If DATA still has to wait, keep the body and the full `StreamRef`. Retry DATA alone. On reset or loss of permission, discard any commands you have yet to submit. Continue returning tickets for accepted commands.
+
+The binding wakes its HTTP/2 driver when command capacity returns. If a separate application driver owns a parked response, wake that driver as well. A ticket from a different stream on the same connection can supply the capacity it needs.
 
 ## Waiting for a response
 

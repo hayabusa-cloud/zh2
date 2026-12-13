@@ -19,17 +19,74 @@ case $kind in
     target=code.hybscloud.com/zh2
     cat > main.go <<'GO'
 package main
+
 import (
 	"bytes"
+
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zh2"
+	"code.hybscloud.com/zh2/route"
 )
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
 func main() {
-	c, err := zh2.NewConn(zh2.ClientRole, zh2.Options{})
-	if err != nil { panic(err) }
-	if err := c.Start(); err != nil { panic(err) }
-	out, err := c.NextOutput()
-	if err != nil { panic(err) }
-	if !bytes.Equal(out.Bytes(), zh2.ClientPreface) { panic("client preface") }
+	var received, completed bool
+	server, err := zh2.NewConn(zh2.ServerRole, zh2.Options{
+		OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+			target, ok := route.Opening(fields)
+			host, source := target.Authority()
+			if !ok || !end || target.Method() != "GET" || target.Scheme() != "https" ||
+				host != "example.test" || source != route.PseudoAuthority || target.RawPath() != "/ping?live" {
+				panic("request target")
+			}
+			received = true
+		},
+	})
+	check(err)
+	check(server.Start())
+	client, err := zh2.NewConn(zh2.ClientRole, zh2.Options{
+		OnComplete: func(ticket zh2.Ticket) {
+			check(ticket.Return())
+			completed = true
+		},
+	})
+	check(err)
+	check(client.Start())
+	_, _, err = client.Request([]zh2.Header{
+		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: "example.test"}, {Name: ":path", Value: "/ping?live"},
+	}, true)
+	check(err)
+	for first := true; !received; first = false {
+		out, err := client.NextOutput()
+		check(err)
+		p := out.Bytes()
+		if first && !bytes.Equal(p, zh2.ClientPreface) {
+			panic("client preface")
+		}
+		ready, err := out.Ready()
+		check(err)
+		if !ready {
+			panic("client output blocked")
+		}
+		check(out.Accept())
+		n, err := server.Input(p, 1)
+		if err != iox.ErrWouldBlock {
+			check(err)
+		}
+		if n != len(p) {
+			panic("short input")
+		}
+		check(out.Advance(n, nil))
+	}
+	if !completed {
+		panic("request ticket still pending")
+	}
 }
 GO
     ;;
@@ -42,6 +99,7 @@ import (
 	"context"
 
 	"code.hybscloud.com/urex"
+	"code.hybscloud.com/uring"
 	h2 "code.hybscloud.com/zh2/urex"
 )
 
@@ -56,6 +114,7 @@ func main() {
 	check(err)
 	options, err := binding.Configure(urex.DefaultRuntimeOptions())
 	check(err)
+	options.Options = append(options.Options, func(o *uring.Options) { o.LockedBufferMem = 256 << 10 })
 	owner, err := urex.NewRuntime(binding.Middleware()(urex.NoopHandler{}), options)
 	check(err)
 	defer func() { check(owner.Shutdown()) }()
