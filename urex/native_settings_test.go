@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
 	h2urex "code.hybscloud.com/zh2/urex"
@@ -134,6 +135,123 @@ func peerGET(t *testing.T, rt *urex.Runtime, peer net.Conn) {
 	peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 1, zh2.NewHpackEncoder(4096).Encode(nil, fields))
 }
 
+// Hold the only output record until we have observed the peer's first
+// request or error. The runtime can still deliver input in the meantime.
+func beforeSettings(t *testing.T, opts zh2.Options) (*urex.Runtime, *zh2.Conn, net.Conn, func()) {
+	t.Helper()
+	policy := oneOutputRecord(t)
+	var held urex.Reservation
+	var core *zh2.Conn
+	opts.OnReady = func(c *zh2.Conn) { core = c }
+	rt, b := nativeWith(t, h2urex.Options{
+		Residents: 1, Quantum: 1, Policy: policy, Core: opts,
+		Check: func(e urex.Endpoint, f urex.Frontier) error {
+			if f == urex.ResumeFrontier && core == nil && held == (urex.Reservation{}) {
+				// Keep the initial SETTINGS private while servicing peer input.
+				var err error
+				held, err = policy.Reserve(e, urex.Resources{Records: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			return policy.Check(e, f)
+		},
+	}, nil)
+	release := func() {
+		if held != (urex.Reservation{}) {
+			if err := held.Return(); err != nil {
+				t.Error(err)
+			}
+			held = urex.Reservation{}
+			b.Wake()
+		}
+	}
+	t.Cleanup(release)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peer.Close() })
+	if _, err := peer.Write(zh2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	peerInput(t, peer, zh2.FrameSettings, 0, 0, nil)
+	poll(t, rt, func() bool { return core != nil && policy.Stats().Pressure > 0 })
+	return rt, core, peer, release
+}
+
+func TestNativeSettingsACKBeforeAdmission(t *testing.T) {
+	var requests, closed int
+	rt, core, peer, release := beforeSettings(t, zh2.Options{
+		OnHeaders: func(zh2.StreamRef, []zh2.Header, bool) { requests++ },
+		OnClose: func(_ *zh2.Conn, err error) {
+			closed++
+			if err != zh2.ErrProtocolError {
+				t.Errorf("close: %v", err)
+			}
+		},
+	})
+	peerInput(t, peer, zh2.FrameSettings, zh2.FlagACK, 0, nil)
+	fields := []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}}
+	peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 1, zh2.NewHpackEncoder(4096).Encode(nil, fields))
+	poll(t, rt, func() bool { return core.Err() != nil || requests != 0 })
+	release()
+	if core.Err() != zh2.ErrProtocolError || requests != 0 {
+		t.Fatalf("early ACK: err=%v requests=%d", core.Err(), requests)
+	}
+	for _, ack := range []bool{false, true} {
+		if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || f.HasFlag(zh2.FlagACK) != ack {
+			t.Fatalf("expected SETTINGS ack=%t, got %+v", ack, f)
+		}
+	}
+	f := peerOutput(t, rt, peer)
+	if _, code, _, err := zh2.ParseGoAway(f); f.Type != zh2.FrameGoAway || err != nil || code != zh2.ErrCodeProtocolError {
+		t.Fatalf("GOAWAY: type=%d code=%d err=%v", f.Type, code, err)
+	}
+	poll(t, rt, func() bool { return closed > 0 })
+	if closed != 1 || !core.Retired() {
+		t.Fatalf("closed=%d retired=%t", closed, core.Retired())
+	}
+}
+
+func TestNativeConnectBeforeAdmission(t *testing.T) {
+	var requests []uint32
+	var reset uint32
+	rt, core, peer, release := beforeSettings(t, zh2.Options{
+		EnableConnect: true,
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+			requests = append(requests, s.ID())
+		},
+		OnReset: func(_ zh2.StreamRef, code uint32) { reset = code },
+	})
+	fields := []zh2.Header{
+		{Name: ":method", Value: "CONNECT"}, {Name: ":protocol", Value: "test"},
+		{Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"},
+		{Name: ":path", Value: "/"},
+	}
+	enc := zh2.NewHpackEncoder(4096)
+	peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders, 1, enc.Encode(nil, fields))
+	poll(t, rt, func() bool { return reset != 0 || len(requests) > 0 || core.Err() != nil })
+	if reset != zh2.ErrCodeProtocolError || len(requests) != 0 || core.Err() != nil {
+		t.Fatalf("early CONNECT: reset=%d requests=%v err=%v", reset, requests, core.Err())
+	}
+	release()
+	for _, ack := range []bool{false, true} {
+		if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || f.HasFlag(zh2.FlagACK) != ack {
+			t.Fatalf("expected SETTINGS ack=%t, got %+v", ack, f)
+		}
+	}
+	f := peerOutput(t, rt, peer)
+	if code, err := zh2.ParseRSTStream(f); f.Type != zh2.FrameRSTStream || f.StreamID != 1 || code != zh2.ErrCodeProtocolError || err != nil {
+		t.Fatalf("expected reset of stream 1: %+v", f)
+	}
+	peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders, 3, enc.Encode(nil, fields))
+	poll(t, rt, func() bool { return len(requests) > 0 || core.Err() != nil })
+	if !slices.Equal(requests, []uint32{3}) {
+		t.Fatalf("requests after advertisement: %v, err=%v", requests, core.Err())
+	}
+}
+
 func TestNativeDataRecordCapacity(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -220,7 +338,8 @@ func TestNativeDataRecordCapacity(t *testing.T) {
 	}
 }
 
-func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
+func clientPeer(t *testing.T, rt *urex.Runtime, limit uint32) net.Conn {
+	t.Helper()
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +348,130 @@ func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
 	if err := ln.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = rt.Connect("tcp4", ln.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	peer := pollPeer(t, rt, ln.Accept)
+	t.Cleanup(func() { peer.Close() })
+	if err = peer.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peerLimit(t, peer, limit)
+	preface := make([]byte, len(zh2.ClientPreface))
+	pollPeer(t, rt, func() (int, error) { return io.ReadFull(peer, preface) })
+	if !bytes.Equal(preface, zh2.ClientPreface) {
+		t.Fatalf("client preface %q", preface)
+	}
+	if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || f.HasFlag(zh2.FlagACK) {
+		t.Fatalf("initial settings: %+v", f)
+	}
+	peerInput(t, peer, zh2.FrameSettings, zh2.FlagACK, 0, nil)
+	if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || !f.HasFlag(zh2.FlagACK) {
+		t.Fatalf("initial ACK: %+v", f)
+	}
+	return peer
+}
+
+func peerLimit(t *testing.T, peer net.Conn, limit uint32) {
+	t.Helper()
+	peerInput(t, peer, zh2.FrameSettings, 0, 0, zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsMaxConcurrentStreams, Value: limit}}))
+}
+
+func TestNativeHeaderTable(t *testing.T) {
+	var c *zh2.Conn
+	var replies int
+	response := []zh2.Header{{Name: ":status", Value: "204"}, {Name: "x-version"}}
+	rt, binding := native(t, zh2.Options{
+		OnReady:    func(core *zh2.Conn) { c = core },
+		OnComplete: returnTicket(t),
+		OnHeaders: func(_ zh2.StreamRef, h []zh2.Header, end bool) {
+			if !end || !slices.Equal(h, response) {
+				t.Fatal("unexpected response fields")
+			}
+			replies++
+		},
+	})
+	peer := clientPeer(t, rt, 1)
+	endpoint, ok := binding.Endpoint(c)
+	if !ok {
+		t.Fatal("client missing after handshake")
+	}
+
+	request := []zh2.Header{
+		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}, {Name: "x-version"},
+	}
+	var decoded []zh2.Header
+	decoder := zh2.NewHpackDecoder(4096, func(h zh2.Header) { decoded = append(decoded, h) })
+	encoder := zh2.NewHpackEncoder(4096)
+	// Each new value is indexed on the next stream. Both directions
+	// wrap their field storage while the same endpoint stays live.
+	for i := range 12 {
+		value := string(bytes.Repeat([]byte{byte('a' + i/2)}, 1024))
+		request[4].Value, response[1].Value = value, value
+		s, _, err := binding.Request(endpoint, request, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := peerOutput(t, rt, peer)
+		if f.Type != zh2.FrameHeaders || f.StreamID != s.ID() {
+			t.Fatalf("expected opening for stream %d", s.ID())
+		}
+		decoded = decoded[:0]
+		if err := decoder.Decode(f.Payload); err != nil || !slices.Equal(decoded, request) {
+			t.Fatalf("stream %d: incorrect request fields, %v", s.ID(), err)
+		}
+		peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, f.StreamID, encoder.Encode(nil, response))
+		poll(t, rt, func() bool { return replies == i+1 })
+	}
+}
+
+func TestNativeHeadersBeforeOpening(t *testing.T) {
+	p := oneOutputRecord(t)
+	var c *zh2.Conn
+	var closed int
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Policy: p, Check: p.Check, Core: zh2.Options{
+		OnReady:   func(core *zh2.Conn) { c = core },
+		OnHeaders: func(zh2.StreamRef, []zh2.Header, bool) { t.Error("unsolicited response") },
+		OnClose: func(_ *zh2.Conn, err error) {
+			closed++
+			if err != zh2.ErrProtocolError {
+				t.Errorf("close cause: %v", err)
+			}
+		},
+	}}, nil)
+	peer := clientPeer(t, rt, 1)
+	release := holdOutputRecord(t, rt, b, p, c)
+	pressure := p.Stats().Pressure
+	s, ticket, err := c.Request([]zh2.Header{
+		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return p.Stats().Pressure > pressure })
+	// No CONTINUATION is needed to reject a reply to a private request.
+	peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndStream, s.ID(), nil)
+	poll(t, rt, func() bool { return c.Err() != nil })
+	release()
+	f := peerOutput(t, rt, peer)
+	if _, code, _, err := zh2.ParseGoAway(f); f.Type != zh2.FrameGoAway || err != nil || code != zh2.ErrCodeProtocolError {
+		t.Fatalf("first frame: type=%d code=%d err=%v", f.Type, code, err)
+	}
+	if r, ok := ticket.Observe(); !ok || !r.Done || r.Err != zh2.ErrProtocolError || r.WireWritten != 0 {
+		t.Fatalf("opening result: %+v valid=%t", r, ok)
+	}
+	if err := ticket.Return(); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return closed > 0 })
+	if closed != 1 || !c.Retired() {
+		t.Fatalf("close count=%d retired=%t", closed, c.Retired())
+	}
+}
+
+func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
 	p := oneOutputRecord(t)
 	var c *zh2.Conn
 	var waiting zh2.Ticket
@@ -252,30 +495,7 @@ func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
 			}
 		},
 	}}, nil)
-	if _, err = rt.Connect("tcp4", ln.Addr().String()); err != nil {
-		t.Fatal(err)
-	}
-	peer := pollPeer(t, rt, ln.Accept)
-	defer peer.Close()
-	if err = peer.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	setLimit := func(limit uint32) {
-		peerInput(t, peer, zh2.FrameSettings, 0, 0, zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsMaxConcurrentStreams, Value: limit}}))
-	}
-	setLimit(2)
-	preface := make([]byte, len(zh2.ClientPreface))
-	pollPeer(t, rt, func() (int, error) { return io.ReadFull(peer, preface) })
-	if !bytes.Equal(preface, zh2.ClientPreface) {
-		t.Fatalf("client preface %q", preface)
-	}
-	if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || f.HasFlag(zh2.FlagACK) {
-		t.Fatalf("initial settings: %+v", f)
-	}
-	peerInput(t, peer, zh2.FrameSettings, zh2.FlagACK, 0, nil)
-	if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || !f.HasFlag(zh2.FlagACK) {
-		t.Fatalf("initial ACK: %+v", f)
-	}
+	peer := clientPeer(t, rt, 2)
 	fields := []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/first"}}
 	first, _, err := c.Request(fields, true)
 	if err != nil {
@@ -293,7 +513,7 @@ func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
 	}
 	waiting = ticket
 	poll(t, rt, func() bool { return p.Stats().Pressure > pressure })
-	setLimit(0)
+	peerLimit(t, peer, 0)
 	// The response on stream 1 proves the preceding SETTINGS was processed.
 	encoder := zh2.NewHpackEncoder(4096)
 	reply := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -311,7 +531,7 @@ func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
 	if r, ok := waiting.Observe(); !ok || r.Done || r.WireWritten != 0 {
 		t.Fatalf("parked ticket: %+v, valid=%t", r, ok)
 	}
-	setLimit(1)
+	peerLimit(t, peer, 1)
 	if f := peerOutput(t, rt, peer); f.Type != zh2.FrameSettings || !f.HasFlag(zh2.FlagACK) {
 		t.Fatalf("restored-limit ACK: %+v", f)
 	}
@@ -322,6 +542,93 @@ func TestNativePreparedOpeningWaitsForPeerCapacity(t *testing.T) {
 	poll(t, rt, func() bool { return receipts > 0 })
 	if receipts != 1 || receipt.Err != nil || receipt.WireWritten != 9+len(f.Payload) {
 		t.Fatalf("resumed ticket: %+v, deliveries=%d", receipt, receipts)
+	}
+}
+
+// The two reset codes and the peer limit stay the same. Only the peer end
+// on the locally canceled stream should let another request open.
+func TestNativePeerEndBeforeResetAdmission(t *testing.T) {
+	p := oneOutputRecord(t)
+	var c *zh2.Conn
+	var markers int
+	var resets []uint32
+	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Policy: p, Check: p.Check, Core: zh2.Options{
+		OnReady: func(v *zh2.Conn) { c = v },
+		OnComplete: func(ticket zh2.Ticket) {
+			if err := ticket.Return(); err != nil {
+				t.Error(err)
+			}
+		},
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, end bool) {
+			if s.ID() != 5 || end {
+				t.Errorf("unexpected delivery on %d, end=%t", s.ID(), end)
+			}
+			markers++
+		},
+		OnReset: func(s zh2.StreamRef, code uint32) {
+			if code != zh2.ErrCodeFrameSizeError {
+				t.Errorf("stream %d reset code %d", s.ID(), code)
+			}
+			resets = append(resets, s.ID())
+		},
+	}}, nil)
+	peer := clientPeer(t, rt, 3)
+	fields := []zh2.Header{
+		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"},
+	}
+	request := func(id uint32) zh2.StreamRef {
+		t.Helper()
+		s, _, err := c.Request(fields, true)
+		if err != nil || s.ID() != id {
+			t.Fatalf("request %d got %d, %v", id, s.ID(), err)
+		}
+		return s
+	}
+	opening := func(id uint32) {
+		t.Helper()
+		if f := peerOutput(t, rt, peer); f.Type != zh2.FrameHeaders || f.StreamID != id || !f.HasFlag(zh2.FlagEndStream) {
+			t.Fatalf("expected opening on %d, got %+v", id, f)
+		}
+	}
+	local := request(1)
+	request(3)
+	request(5)
+	opening(1)
+	opening(3)
+	opening(5)
+
+	release := holdOutputRecord(t, rt, b, p, c)
+	pressure := p.Stats().Pressure
+	if err := local.Reset(zh2.ErrCodeFrameSizeError); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, rt, func() bool { return p.Stats().Pressure > pressure })
+	peerInput(t, peer, zh2.FramePriority, 0, 3, []byte{0})
+
+	// Deliver a response on stream 5 after each end as an input fence.
+	encoder := zh2.NewHpackEncoder(4096)
+	for i, id := range []uint32{3, 1} {
+		peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, id, []byte{0x88})
+		status := []string{"103", "200"}[i]
+		block := encoder.Encode(nil, []zh2.Header{{Name: ":status", Value: status}})
+		peerInput(t, peer, zh2.FrameHeaders, zh2.FlagEndHeaders, 5, block)
+		poll(t, rt, func() bool { return markers > i })
+		if id == 1 {
+			request(7)
+		}
+		if _, _, err := c.Request(fields, true); err != iox.ErrWouldBlock {
+			t.Fatalf("extra opening after peer end on %d: %v", id, err)
+		}
+	}
+	release()
+	f := peerOutput(t, rt, peer)
+	if code, err := zh2.ParseRSTStream(f); err != nil || f.Type != zh2.FrameRSTStream || f.StreamID != 3 || code != zh2.ErrCodeFrameSizeError {
+		t.Fatalf("expected frame-size error on 3, got %+v", f)
+	}
+	opening(7)
+	if !slices.Equal(resets, []uint32{1, 3}) {
+		t.Fatalf("reset callbacks %v", resets)
 	}
 }
 
@@ -393,6 +700,10 @@ func testPeerErrorBeforeResponse(t *testing.T, body bool) {
 			}
 			if r, _ := done.Observe(); r.Err == zh2.GoAwayError(code) {
 				denyResume = true
+				// Cleanup in the callback must preserve the borrowed frame's cause.
+				if err := stream.Reset(zh2.ErrCodeCancel); err != nil {
+					t.Error(err)
+				}
 			}
 			if err := done.Return(); err != nil {
 				t.Error(err)

@@ -92,6 +92,8 @@ server := zh2.Options{
 
 每条受理的写命令都会得到一张票据。本地写入完成时，`OnComplete` 归还票据，槽位便可再次使用。一次成功的 `GET /healthz` 用两张票据，响应头和正文各一张。如果写命令无法入队，这个服务会重置当前流。
 
+如果需要先确认站点再选择路径，可以用 `route.Apply` [包装请求处理函数](docs/native.md#routing-a-server-request)。中间件只在收到初始请求头时执行一次。DATA 和尾部字段仍由该流原来的回调处理。
+
 要运行这个服务，按包名导入 `code.hybscloud.com/zh2` 和 `code.hybscloud.com/urex`，并为 `code.hybscloud.com/zh2/urex` 指定别名 `h2urex`。
 
 ```go
@@ -120,7 +122,7 @@ curl --http2-prior-knowledge -i http://127.0.0.1:8080/healthz
 
 ### 用 urex 客户端检查服务
 
-客户端可以用 `HEAD /healthz` 检查刚才的服务。将 `addr` 设为服务端地址，例如 `127.0.0.1:8080`，并导入 `context` 和 `strconv`。这次检查只建立一条连接。收到服务端的首个 SETTINGS 帧时，`OnReady` 提交请求，随后 `OnHeaders` 接收响应。收到 `103 Early Hints` 时仍要等待最终状态码。
+urex 客户端也可以用 `HEAD /healthz` 检查同一台服务器。将 `addr` 设为服务端地址，例如 `127.0.0.1:8080`，并导入 `context` 和 `strconv`。这次检查只建立一条连接。收到服务端的首个 SETTINGS 帧时，`OnReady` 提交请求。`OnHeaders` 跳过 `103 Early Hints`，保存最终状态码。响应可能就此结束，也可能稍后才结束，例如以一个空的 DATA 帧结束。
 
 ```go
 request := []zh2.Header{
@@ -132,13 +134,15 @@ request := []zh2.Header{
 var (
 	status     int
 	requestErr error
-	ended      bool
+	complete   bool
+	stopped    bool
 )
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
 		_, _, requestErr = c.Request(request, true)
 	},
-	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+		complete = end
 		for _, field := range fields {
 			if field.Name != ":status" {
 				continue
@@ -149,8 +153,9 @@ client := zh2.Options{
 			return
 		}
 	},
-	OnReset: func(zh2.StreamRef, uint32) { ended = true },
-	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnData:  func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
+	OnReset: func(zh2.StreamRef, uint32) { stopped = true },
+	OnClose: func(*zh2.Conn, error) { stopped = true },
 	OnComplete: func(t zh2.Ticket) {
 		result, _ := t.Observe()
 		requestErr = result.Err
@@ -174,7 +179,7 @@ handler := binding.Middleware()(&events)
 
 将 `handler` 和配置好的选项传给 `urex.NewRuntime`。`Start` 成功后，检查 `runtime.Connect("tcp4", addr)` 返回的错误，再在同一个 goroutine 中轮询。为检查设定截止时间，`Poll` 返回 `iox.ErrWouldBlock` 时退避等待，遇到无法继续轮询的错误时将其返回给调用方。
 
-即使流已重置或连接已关闭，也先读 `status`。`/healthz` 的预期状态码是 `200`，`/ping` 是 `204`。如果 `status` 仍为零，遇到传输错误（`transportErr`）、无法重试的请求错误（`requestErr`）、流重置或连接关闭（`ended`）就结束检查。
+先检查 `complete`。如果为 `true`，即使之后流被重置或连接已关闭，也可以读取 `status`。`/healthz` 的预期状态码是 `200`，`/ping` 是 `204`。如果在响应完成前发生传输错误（`transportErr`）、无法重试的请求错误（`requestErr`）、流重置或连接关闭（`stopped`），就结束检查，按响应不完整处理。
 
 要在连接仍可用时重试因 `iox.ErrWouldBlock` 未被受理的请求，可在 `OnReady` 中保存 `binding.Endpoint(c)` 返回的端点，等有空闲容量后在该端点上调用 `binding.Request`。同一连接上有多个请求时，按 `StreamRef` 分别保存结果。[在一条连接上处理两个请求](docs/native.md#waiting-for-a-response)
 
@@ -188,7 +193,7 @@ handler := binding.Middleware()(&events)
 | 传入字节并通知输入结束 | `Input`, `InputEnd` |
 | 发起请求、发送响应或重置流 | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
 | 读取本地写入结果并释放槽位 | `Ticket.Observe`, `Ticket.Return` |
-| 向传输层提交输出并报告进度 | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| 向传输层提交输出并报告进度 | `NextOutput`, `Output.Ready`, `Accept`, `AcceptAfterInput`, `Advance`, `Discard` |
 | 在回调后保留 DATA 并于使用完毕后归还 | `DataChunk.Retain`, `DataLoan.Return` |
 | 排空、中止或复用连接 | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
 | 检查流的准入、数据交付和输出恢复 | `Options.Check` |
@@ -197,11 +202,11 @@ handler := binding.Middleware()(&events)
 
 ## 输入、输出与数据保留
 
-`Input(p, quantum)` 返回已消费的字节数。遇到 `iox.ErrMore`，在下一轮传入 `p[n:]`。遇到 `iox.ErrWouldBlock`，等待更多输入。如果提供的字节恰好在一个 HEADERS 帧末尾用完，`Input` 可能返回 `nil`，此时头块仍在等待 CONTINUATION。
+`Input(p, quantum)` 返回已消费的字节数。如果回调可能中止连接，先检查 `Conn.Closed()`。连接已关闭时，停止解析输入。遇到 `iox.ErrMore`，在下一轮传入 `p[n:]`。遇到 `iox.ErrWouldBlock`，等待更多输入。如果提供的字节恰好在一个 HEADERS 帧末尾用完，`Input` 可能返回 `nil`，此时头块仍在等待 CONTINUATION。
 
 头字段和 DATA 只在各自的回调期间借用。如果稍后还要使用头字段，请先复制。`DataChunk.Retain` 将 DATA 复制到独立的存储区，传输层的输入缓冲区仍可接收控制帧。每份借出的数据都要归还一次，即使流已重置或连接已经关闭。
 
-直接驱动输出时，在向传输层提交字节前检查 `Output.Ready`。传输层受理后调用 `Accept`，释放这些字节后再调用 `Advance(n, err)`。如果新的 SETTINGS 暂时阻止了尚未提交的 DATA 帧，`Discard` 可以让出输出位置，先发送控制帧，原 DATA 命令仍在队列中。[核心执行契约](docs/core.md)
+直接驱动输出时，在提交前检查 `Output.Ready`。传输层受理后调用 `Accept`。如果输入队列中还有已接收但未读取的数据，改用 `AcceptAfterInput(pending)`，传入未读字节数。待传输层释放已提交的字节后，再调用 `Advance(n, err)`。如果新的 SETTINGS 暂时阻止了尚未提交的 DATA 帧，`Discard` 可以让出输出位置，先发送控制帧，原 DATA 命令仍在队列中。[核心执行契约](docs/core.md)
 
 ## CONNECT 与关闭
 

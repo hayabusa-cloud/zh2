@@ -7,6 +7,9 @@
 package urex_test
 
 import (
+	"context"
+	"log"
+
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
 	"code.hybscloud.com/zh2/route"
@@ -16,22 +19,33 @@ import (
 func ExampleBinding_server() {
 	pong := []zh2.Header{{Name: ":status", Value: "204"}}
 	miss := []zh2.Header{{Name: ":status", Value: "404"}}
-	binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: zh2.Options{
-		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, _ bool) {
-			target, ok := route.Opening(fields)
-			if !ok {
+	wrongSite := []zh2.Header{{Name: ":status", Value: "421"}}
+	reply := func(s zh2.StreamRef, fields []zh2.Header) {
+		if _, err := s.SendHeaders(fields, true); err != nil {
+			_ = s.Reset(zh2.ErrCodeInternalError)
+		}
+	}
+	site := func(next route.Handler) route.Handler {
+		return func(s zh2.StreamRef, target route.Target, end bool) {
+			if host, _ := target.Authority(); host != "example.test" {
+				reply(s, wrongSite)
 				return
 			}
-			response := miss
-			if target.Method() == "GET" && target.RawPath() == "/ping" {
-				response = pong
-			}
-			if _, err := s.SendHeaders(response, true); err != nil {
-				_ = s.Reset(zh2.ErrCodeInternalError)
-			}
-		},
+			next(s, target, end)
+		}
+	}
+	serve := func(s zh2.StreamRef, target route.Target, _ bool) {
+		if target.Method() == "GET" && target.RawPath() == "/ping" {
+			reply(s, pong)
+			return
+		}
+		reply(s, miss)
+	}
+	core := zh2.Options{
+		OnHeaders:  route.Apply(serve, site).Wrap(nil),
 		OnComplete: func(ticket zh2.Ticket) { _ = ticket.Return() },
-	}})
+	}
+	binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: core})
 	if err != nil {
 		panic(err)
 	}
@@ -39,7 +53,10 @@ func ExampleBinding_server() {
 	if err != nil {
 		panic(err)
 	}
-	runtime, err := urex.NewRuntime(binding.Middleware()(urex.NoopHandler{}), options)
+	var events urex.ServeMux
+	events.OnError(func(_ context.Context, err error) { log.Print(err) })
+	handler := urex.Apply(&events, binding.Middleware())
+	runtime, err := urex.NewRuntime(handler, options)
 	if err != nil {
 		panic(err)
 	}

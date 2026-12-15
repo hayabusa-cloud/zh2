@@ -114,7 +114,10 @@ func main() {
 	check(err)
 	options, err := binding.Configure(urex.DefaultRuntimeOptions())
 	check(err)
-	options.Options = append(options.Options, func(o *uring.Options) { o.LockedBufferMem = 256 << 10 })
+	options.Options = append(options.Options, func(o *uring.Options) {
+		o.LockedBufferMem = 256 << 10
+		o.ReadBufferNum = 2
+	})
 	owner, err := urex.NewRuntime(binding.Middleware()(urex.NoopHandler{}), options)
 	check(err)
 	defer func() { check(owner.Shutdown()) }()

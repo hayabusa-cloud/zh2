@@ -48,6 +48,96 @@ func TestInputEndWithAnOpenStream(t *testing.T) {
 	}
 }
 
+func TestDrainedDuringPeerReset(t *testing.T) {
+	var resets []uint32
+	c := rawServer(t, zh2.Options{Streams: 2, OnReset: func(s zh2.StreamRef, _ uint32) {
+		// The callback holds its own closed stream. Only the sibling can
+		// keep the connection busy after the peer's reset.
+		resets = append(resets, s.ID())
+		if !s.Valid() || s.Connection().Drained() != (s.ID() == 3) {
+			t.Fatalf("stream %d during reset: valid=%t drained=%t", s.ID(), s.Valid(), s.Connection().Drained())
+		}
+	}})
+	for _, id := range []uint32{1, 3} {
+		if err := input(t, c, fieldsWire(id, zh2.FlagEndHeaders, requestFields)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Drain(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameGoAway, 0, 0)
+	for _, id := range []uint32{1, 3} {
+		if err := input(t, c, wire(zh2.FrameRSTStream, 0, id, zh2.EncodeRSTStream(zh2.ErrCodeCancel))); err != nil {
+			t.Fatal(err)
+		}
+		if c.Drained() != (id == 3) {
+			t.Fatalf("after reset of stream %d: drained=%t", id, c.Drained())
+		}
+	}
+	if !slices.Equal(resets, []uint32{1, 3}) {
+		t.Fatalf("reset callbacks: %v", resets)
+	}
+}
+
+func TestDrainedWithFinalResponse(t *testing.T) {
+	var stream zh2.StreamRef
+	c := rawServer(t, zh2.Options{OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s }})
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameGoAway, 0, 0)
+	if c.Drained() {
+		t.Fatal("queued final response still needs a write")
+	}
+	admitScheduledFrame(t, c, zh2.FrameHeaders, 1, 0)
+	if !c.Drained() {
+		t.Fatal("completed ticket delayed drain")
+	}
+	if err := ticket.Return(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInputEndWithBorrowedStreamCredit(t *testing.T) {
+	c := rawServer(t, zh2.Options{OnComplete: returning(t),
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+			if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
+				t.Fatal(err)
+			}
+		},
+	})
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameHeaders, 1, 0)
+	if err := input(t, c, wire(zh2.FrameData, 0, 1, []byte("a"))); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameWindowUpdate, 0, 1)
+	update, err := c.NextOutput()
+	if err != nil || !slices.Equal(update.Bytes(), wire(zh2.FrameWindowUpdate, 0, 1, zh2.EncodeWindowUpdate(1))) {
+		t.Fatalf("stream update: %x, %v", update.Bytes(), err)
+	}
+	if err := input(t, c, wire(zh2.FrameData, zh2.FlagEndStream, 1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	c.InputEnd()
+	if c.Err() != nil || c.Retired() {
+		t.Fatalf("EOF before discard: err=%v retired=%t", c.Err(), c.Retired())
+	}
+	if err := update.Discard(); err != nil || !c.Retired() {
+		t.Fatalf("discard: err=%v retired=%t", err, c.Retired())
+	}
+}
+
 func TestTerminalWriteCallbackSeesClosedParent(t *testing.T) {
 	writeErr := errors.New("transport write stopped")
 	for _, prior := range []error{nil, errors.New("transport previously revoked")} {
@@ -278,6 +368,60 @@ func TestCoreGoAwayLastStreamNeverIncreases(t *testing.T) {
 			frames := outputs(t, c)
 			if len(frames) != 1 || frames[0].Type != zh2.FrameGoAway || binary.BigEndian.Uint32(frames[0].Payload) != 5 {
 				t.Fatalf("GOAWAY boundary survived parent reuse: %+v", frames)
+			}
+		})
+	}
+}
+
+func TestPeerResetWakesDrainOnWithdrawnRefusal(t *testing.T) {
+	for _, cut := range []string{"queued", "private", "accepted"} {
+		t.Run(cut, func(t *testing.T) {
+			wakes := 0
+			c := rawServer(t, zh2.Options{Wake: func() { wakes++ }})
+			if err := c.Drain(time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			admitScheduledFrame(t, c, zh2.FrameGoAway, 0, 0)
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+				t.Fatal(err)
+			}
+			var refusal zh2.Output
+			if cut != "queued" {
+				refusal = borrowScheduledFrame(t, c, zh2.FrameRSTStream, 1, 0)
+				if cut == "accepted" {
+					if err := refusal.Accept(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if c.Drained() {
+				t.Fatal("drained with refusal outstanding")
+			}
+			wakes = 0
+			for range 2 {
+				if err := input(t, c, wire(zh2.FrameRSTStream, 0, 1, []byte{0, 0, 0, 8})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 1
+			if cut == "accepted" {
+				want = 0
+			}
+			if wakes != want || c.Drained() != (cut == "queued") {
+				t.Errorf("wakes=%d, want %d, drained=%t", wakes, want, c.Drained())
+			}
+			switch cut {
+			case "private":
+				if err := refusal.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			case "accepted":
+				if err := refusal.Advance(len(refusal.Bytes()), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !c.Drained() {
+				t.Fatal("still draining after refusal settled")
 			}
 		})
 	}

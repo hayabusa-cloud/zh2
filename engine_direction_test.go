@@ -84,6 +84,133 @@ func TestSendWindowIndependentOfRetainedReceiveLoan(t *testing.T) {
 	}
 }
 
+func connectFields(extended bool) []zh2.Header {
+	fields := []zh2.Header{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "example.com:443"}}
+	if extended {
+		fields = append(fields, zh2.Header{Name: ":scheme", Value: "https"}, zh2.Header{Name: ":path", Value: "/room"}, zh2.Header{Name: ":protocol", Value: "example"})
+	}
+	return fields
+}
+
+func TestConnectRequestTrailers(t *testing.T) {
+	for _, extended := range []bool{false, true} {
+		for _, status := range []string{"200", "403"} {
+			t.Run(fmt.Sprintf("extended=%t/%s", extended, status), func(t *testing.T) {
+				client := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
+				server := core(t, zh2.ServerRole, zh2.Options{EnableConnect: extended})
+				pump(t, client, server, 32)
+				fields := connectFields(extended)
+				s, _, err := client.Request(fields, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				outputs(t, client)
+				trailers := []zh2.Header{{Name: "x-end", Value: "ok"}}
+				for _, code := range []string{"103", status} {
+					if ticket, err := s.SendData([]byte("x"), false); err != zh2.ErrInvalidTransition || ticket != (zh2.Ticket{}) {
+						t.Fatalf("pending CONNECT admitted DATA before %s: %v", code, err)
+					}
+					if ticket, err := s.SendHeaders(trailers, true); err != zh2.ErrInvalidTransition || ticket != (zh2.Ticket{}) {
+						t.Fatalf("pending CONNECT admitted trailers before %s: %v", code, err)
+					}
+					if frames := outputs(t, client); len(frames) != 0 {
+						t.Fatalf("refused trailers produced %v", frames)
+					}
+					response := []zh2.Header{{Name: ":status", Value: code}}
+					if err := input(t, client, fieldsWire(s.ID(), zh2.FlagEndHeaders, response)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := zh2.FrameHeaders
+				if status == "200" {
+					want = zh2.FrameData
+					_, err = s.SendData(nil, true)
+				} else {
+					_, err = s.SendHeaders(trailers, true)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if frames := outputs(t, client); len(frames) != 1 || frames[0].Type != want || !frames[0].HasFlag(zh2.FlagEndStream) {
+					t.Fatalf("request end after %s: %v", status, frames)
+				}
+			})
+		}
+	}
+}
+
+func TestDeclineFinalDelivery(t *testing.T) {
+	for _, frontier := range []zh2.Frontier{zh2.ReceiveHeadersFrontier, zh2.ReceiveDataFrontier} {
+		for _, sent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("frontier=%d/end-sent=%t", frontier, sent), func(t *testing.T) {
+				resets := 0
+				c := core(t, zh2.ClientRole, zh2.Options{
+					OnComplete: returning(t),
+					Check: func(e zh2.Event) error {
+						if e.Frontier == frontier {
+							return zh2.ErrStreamReset
+						}
+						return nil
+					},
+					OnReset: func(s zh2.StreamRef, code uint32) {
+						if s.ID() != 1 || code != zh2.ErrCodeCancel {
+							t.Fatal(s.ID(), code)
+						}
+						resets++
+					},
+				})
+				peerLimit(t, c, 1)
+				s, _, err := c.Request(requestFields, sent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				outputs(t, c)
+				if !sent {
+					if _, err := s.SendData(nil, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				flags := uint8(zh2.FlagEndHeaders)
+				if frontier == zh2.ReceiveHeadersFrontier {
+					flags |= zh2.FlagEndStream
+				}
+				if err := input(t, c, fieldsWire(1, flags, []zh2.Header{{Name: ":status", Value: "200"}})); err != nil {
+					t.Fatal(err)
+				}
+				if frontier == zh2.ReceiveDataFrontier {
+					if err := input(t, c, wire(zh2.FrameData, zh2.FlagEndStream, 1, []byte("ok"))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_, _, err = c.Request(requestFields, true)
+				if sent && err != nil || !sent && err != iox.ErrWouldBlock {
+					t.Fatalf("sibling admission: %v", err)
+				}
+				var wireResets int
+				var credit uint32
+				for _, f := range outputs(t, c) {
+					switch f.Type {
+					case zh2.FrameRSTStream:
+						wireResets++
+					case zh2.FrameWindowUpdate:
+						n, err := zh2.ParseWindowUpdate(f)
+						if err != nil || f.StreamID != 0 {
+							t.Fatal(f.StreamID, err)
+						}
+						credit += n
+					}
+				}
+				if resets != 1 || sent && wireResets != 0 || !sent && wireResets != 1 {
+					t.Fatalf("local resets %d, wire resets %d", resets, wireResets)
+				}
+				if frontier == zh2.ReceiveDataFrontier && credit != 2 {
+					t.Fatalf("returned connection credit %d", credit)
+				}
+			})
+		}
+	}
+}
+
 func TestDataAdmissionAndPrefix(t *testing.T) {
 	const size = 5
 	settings := func(n uint32) []byte {
@@ -263,10 +390,7 @@ func TestConnectResponseHalfClosesOneDirection(t *testing.T) {
 			}})
 			client := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
 			pump(t, client, server, 32)
-			fields := []zh2.Header{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "example.com:443"}}
-			if extended {
-				fields = append(fields, zh2.Header{Name: ":scheme", Value: "https"}, zh2.Header{Name: ":path", Value: "/room"}, zh2.Header{Name: ":protocol", Value: "example"})
-			}
+			fields := connectFields(extended)
 			s, _, err := client.Request(fields, false)
 			if err != nil {
 				t.Fatal(err)
@@ -284,6 +408,95 @@ func TestConnectResponseHalfClosesOneDirection(t *testing.T) {
 			pump(t, client, server, 3)
 			if received != "last" {
 				t.Fatalf("final request DATA = %q", received)
+			}
+		})
+	}
+}
+
+func TestContentLengthAfterRefusalAndPadding(t *testing.T) {
+	var received string
+	var ended bool
+	c := core(t, zh2.ClientRole, zh2.Options{Commands: 1, OnComplete: returning(t),
+		OnData: func(_ zh2.StreamRef, d zh2.DataChunk, _ bool) {
+			received += string(d.Bytes())
+		},
+		OnHeaders: func(_ zh2.StreamRef, _ []zh2.Header, end bool) { ended = end },
+	})
+	peerLimit(t, c, 1)
+	length := zh2.Header{Name: "content-length", Value: "3"}
+	s, _, err := c.Request(append(requestFields, length), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if _, err := s.SendData([]byte("ab"), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendData([]byte("c"), true); err != iox.ErrWouldBlock {
+		t.Fatalf("busy command slot: %v", err)
+	}
+	outputs(t, c)
+	trailers := []zh2.Header{{Name: "x-done", Value: "yes"}}
+	if _, err := s.SendHeaders(trailers, true); err != zh2.ErrHeaders {
+		t.Fatalf("premature trailers: %v", err)
+	}
+	if _, err := s.SendData([]byte("cd"), true); err != zh2.ErrHeaders {
+		t.Fatalf("excess content: %v", err)
+	}
+	if _, err := s.SendData([]byte("c"), true); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	for _, p := range [][]byte{
+		fieldsWire(s.ID(), zh2.FlagEndHeaders, []zh2.Header{{Name: ":status", Value: "200"}, length}),
+		wire(zh2.FrameData, zh2.FlagPadded, s.ID(), []byte{2, 'a', 'b', 0, 0}),
+		wire(zh2.FrameData, 0, s.ID(), []byte("c")),
+		fieldsWire(s.ID(), zh2.FlagEndHeaders|zh2.FlagEndStream, trailers),
+	} {
+		if err := input(t, c, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if received != "abc" || !ended {
+		t.Fatalf("response content=%q trailers=%t", received, ended)
+	}
+}
+
+func TestConnectRequestLength(t *testing.T) {
+	for _, extended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("extended=%t", extended), func(t *testing.T) {
+			client := core(t, zh2.ClientRole, zh2.Options{Commands: 1, OnComplete: returning(t)})
+			server := core(t, zh2.ServerRole, zh2.Options{
+				Streams: 1, EnableConnect: extended, OnComplete: returning(t),
+				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+					if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "403"}}, true); err != nil {
+						t.Fatal(err)
+					}
+				},
+			})
+			pump(t, client, server, 32)
+			fields := append(connectFields(extended), zh2.Header{Name: "content-length", Value: "1"})
+			s, ticket, err := client.Request(fields, false)
+			if err != zh2.ErrHeaders || s != (zh2.StreamRef{}) || ticket != (zh2.Ticket{}) {
+				t.Fatalf("positive CONNECT length returned stream %d and error %v", s.ID(), err)
+			}
+			fields[len(fields)-1].Value = "0"
+			s, _, err = client.Request(fields, false)
+			if err != nil || s.ID() != 1 {
+				t.Fatal(s.ID(), err)
+			}
+			pump(t, client, server, 32)
+			if _, err := s.SendData(nil, true); err != nil {
+				t.Fatal(err)
+			}
+			pump(t, client, server, 32)
+			next, _, err := client.Request(requestFields, true)
+			if err != nil || next.ID() != 3 {
+				t.Fatalf("next request got stream %d and error %v", next.ID(), err)
+			}
+			pump(t, client, server, 32)
+			if s.Valid() || next.Valid() || client.Err() != nil || server.Err() != nil {
+				t.Fatal("request streams did not close cleanly")
 			}
 		})
 	}

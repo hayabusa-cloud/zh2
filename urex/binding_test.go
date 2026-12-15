@@ -41,14 +41,27 @@ func nativeWith(t testing.TB, opts h2urex.Options, mount func(urex.Middleware) u
 	if err != nil {
 		t.Fatal(err)
 	}
-	o.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
-	o.Options = append(o.Options, ringOptions...)
 	if mount == nil {
 		mount = func(bind urex.Middleware) urex.Handler { return bind(urex.NoopHandler{}) }
 	}
-	rt, err := urex.NewRuntime(mount(b.Middleware()), o)
+	return startNative(t, o, mount(b.Middleware()), ringOptions...), b
+}
+
+func testRing(o *uring.Options) {
+	o.Entries = uring.EntriesPico
+	o.LockedBufferMem = 256 << 10
+	// ByteStream supplies its own read slices. Keep the provided group
+	// at its minimum even when a test needs a larger submission queue.
+	o.ReadBufferNum = 2
+}
+
+func startNative(t testing.TB, o urex.RuntimeOptions, h urex.Handler, ringOptions ...func(*uring.Options)) *urex.Runtime {
+	t.Helper()
+	o.Options = []func(*uring.Options){testRing}
+	o.Options = append(o.Options, ringOptions...)
+	rt, err := urex.NewRuntime(h, o)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("urex.NewRuntime: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := rt.Shutdown(); err != nil {
@@ -56,9 +69,122 @@ func nativeWith(t testing.TB, opts h2urex.Options, mount func(urex.Middleware) u
 		}
 	})
 	if err = rt.Start(context.Background()); err != nil {
+		t.Fatalf("runtime.Start: %v", err)
+	}
+	return rt
+}
+
+func TestNativeSetupPreservesWireOwner(t *testing.T) {
+	for _, opts := range []h2urex.Options{
+		{Residents: 1, InputBytes: 8191},
+		{Residents: 1, Core: zh2.Options{HeaderBytes: 256, HeaderBlockBytes: 128}},
+	} {
+		if b, err := h2urex.New(opts); err != zh2.ErrOptions || b != nil {
+			t.Fatalf("invalid storage returned binding %p, err=%v", b, err)
+		}
+	}
+	b, err := h2urex.New(h2urex.Options{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	return rt, b
+	other, err := h2urex.New(h2urex.Options{Residents: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := b.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := other.Configure(opts)
+	if err != zh2.ErrOptions || got.Stream != opts.Stream || got.Policy != opts.Policy {
+		t.Fatalf("wire owner changed on refusal: %v", err)
+	}
+	mount := b.Middleware()
+	func() {
+		defer func() {
+			if v := recover(); v != "zh2/urex: binding already mounted" {
+				t.Fatalf("unexpected result of second mount: %v", v)
+			}
+		}()
+		b.Middleware()
+	}()
+	rt := startNative(t, opts, mount(urex.NoopHandler{}))
+	if b.BoundRuntime() != rt || other.BoundRuntime() != nil {
+		t.Fatal("wrong owner published after refused setup")
+	}
+}
+
+func TestNativeMiddlewareCapturesChildren(t *testing.T) {
+	b, err := h2urex.New(h2urex.Options{Residents: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := b.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran bool
+	work, err := urex.NewDriver(urex.DriverOptions{
+		Step: func(_ time.Time, stopping bool) urex.DriverState {
+			ran = !stopping
+			return urex.DriverState{Retired: stopping}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	children := []any{work.Middleware()(urex.NoopHandler{})}
+	mount := b.Middleware(children...)
+	clear(children)
+	rt := startNative(t, o, urex.Apply(urex.NoopHandler{}, mount))
+	poll(t, rt, func() bool { return ran })
+	if b.BoundRuntime() != rt {
+		t.Fatal("binding and child must share the runtime")
+	}
+}
+
+func TestNativeBindingAfterSetupConflict(t *testing.T) {
+	var ready bool
+	b, err := h2urex.New(h2urex.Options{Residents: 1, Core: zh2.Options{
+		OnReady: func(*zh2.Conn) { ready = true },
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := b.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := b.Middleware()
+	var events urex.ServeMux
+	first := mount(&events)
+	second := mount(urex.NoopHandler{})
+
+	// The first handler passes initial inspection. Its downstream mux
+	// acquires an owner while the outer ring is being configured.
+	var winner *urex.Runtime
+	opts.Options = []func(*uring.Options){testRing, func(*uring.Options) {
+		winner = startNative(t, urex.DefaultRuntimeOptions(), &events)
+	}}
+	if rt, err := urex.NewRuntime(first, opts); err != urex.ErrHandlerBound || rt != nil || winner == nil || b.BoundRuntime() != nil {
+		t.Fatalf("conflict: runtime=%p, error=%v, winner=%p, owner=%p", rt, err, winner, b.BoundRuntime())
+	}
+	if err := winner.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shutdown preserves the mux claim. The other handler can still
+	// publish the binding, driver, policy and stream together.
+	opts.Options = []func(*uring.Options){func(*uring.Options) { t.Fatal("claimed mux reached ring setup") }}
+	if rt, err := urex.NewRuntime(first, opts); err != urex.ErrHandlerBound || rt != nil {
+		t.Fatalf("claimed mux: runtime=%p, error=%v", rt, err)
+	}
+	rt := startNative(t, opts, second)
+	dialResident(t, listen(t, rt))
+	poll(t, rt, func() bool { return ready })
+	if b.BoundRuntime() != rt {
+		t.Fatal("the serving runtime must own the binding")
+	}
 }
 
 func suppress(bind urex.Middleware) urex.Handler {
@@ -232,6 +358,11 @@ func TestNativeClientFilteredConnectAndGracefulDrain(t *testing.T) {
 }
 
 func TestNativeFailedConnectNeverActivatesCore(t *testing.T) {
+	t.Run("single resident", func(t *testing.T) { testFailedConnect(t, 1) })
+	t.Run("indexed residents", func(t *testing.T) { testFailedConnect(t, 65) })
+}
+
+func testFailedConnect(t *testing.T, residents int) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +380,8 @@ func TestNativeFailedConnectNeverActivatesCore(t *testing.T) {
 	events.OnError(func(_ context.Context, err error) { transportErr = err })
 	events.OnDisconnect(func(_ context.Context, conn urex.Conn) { disconnected = conn })
 	ready, closed := 0, 0
-	rt, b := nativeWith(t, h2urex.Options{Residents: 1, Core: zh2.Options{
+	rt, b := nativeWith(t, h2urex.Options{Residents: residents, InputBytes: 8192, Core: zh2.Options{
+		Streams: 1, Commands: 1, CommandBytes: 64, Loans: 1, HeaderFields: 4, HeaderBytes: 256, HeaderBlockBytes: 256,
 		OnReady: func(*zh2.Conn) { ready++ },
 		OnClose: func(*zh2.Conn, error) { closed++ },
 	}}, func(bind urex.Middleware) urex.Handler { return bind(&events) })
@@ -314,10 +446,16 @@ func TestNativeProvisionedSendAllocations(t *testing.T) {
 			}
 		}
 	}
+	// ReadMemStats counts the whole process. Use one scheduler processor and
+	// provision the wait loop's sleep timer before the first command.
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
 	gc := debug.SetGCPercent(-1)
 	defer debug.SetGCPercent(gc)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
+	time.Sleep(time.Nanosecond)
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	start := stats.Mallocs
 	if _, err = stream.SendHeaders(fields, false); err != nil {
 		t.Fatal(err)
 	}
@@ -326,18 +464,21 @@ func TestNativeProvisionedSendAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(2)
-	runtime.ReadMemStats(&after)
-	if n := after.Mallocs - before.Mallocs; n != 0 {
+	runtime.ReadMemStats(&stats)
+	if n := stats.Mallocs - start; n != 0 {
 		t.Fatalf("first native output allocations=%d", n)
 	}
-	if n := testing.AllocsPerRun(100, func() {
+	start = stats.Mallocs
+	for range 100 {
 		want := completed + 1
 		if _, err := stream.SendData(payload, false); err != nil {
 			t.Fatal(err)
 		}
 		wait(want)
-	}); n != 0 {
-		t.Fatalf("reused native output allocations=%v", n)
+	}
+	runtime.ReadMemStats(&stats)
+	if n := stats.Mallocs - start; n != 0 {
+		t.Fatalf("allocations across 100 reused native sends=%d", n)
 	}
 }
 
@@ -708,6 +849,91 @@ func TestNativePeerControlsFirstCredit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNativePriorityErrors(t *testing.T) {
+	var closed int
+	rt, _ := native(t, zh2.Options{OnClose: func(_ *zh2.Conn, err error) {
+		closed++
+		if err != zh2.ErrInvalidPriorityLen {
+			t.Errorf("close: %v", err)
+		}
+	}})
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	peerInput(t, peer, zh2.FramePriority, 0, 1, nil)
+	f := peerOutput(t, rt, peer)
+	if code, err := zh2.ParseRSTStream(f); f.Type != zh2.FrameRSTStream || f.StreamID != 1 || err != nil || code != zh2.ErrCodeFrameSizeError {
+		t.Fatalf("expected stream error: %+v", f)
+	}
+	// A valid PRIORITY leaves stream 3 idle.
+	peerInput(t, peer, zh2.FramePriority, 0, 3, make([]byte, 5))
+	peerInput(t, peer, zh2.FramePriority, 0, 3, nil)
+	f = peerOutput(t, rt, peer)
+	if last, code, _, err := zh2.ParseGoAway(f); f.Type != zh2.FrameGoAway || last != 1 || err != nil || code != zh2.ErrCodeFrameSizeError {
+		t.Fatalf("expected connection error: %+v", f)
+	}
+	poll(t, rt, func() bool { return closed != 0 })
+	if closed != 1 {
+		t.Fatalf("closed %d times", closed)
+	}
+}
+
+func TestNativeResetService(t *testing.T) {
+	// Make two resets, a response and both grants eligible in one callback.
+	var requests []zh2.StreamRef
+	opts := zh2.Options{Streams: 4, OnComplete: returnTicket(t)}
+	opts.OnHeaders = func(s zh2.StreamRef, _ []zh2.Header, end bool) {
+		if end {
+			requests = append(requests, s)
+		}
+	}
+	opts.OnData = func(s zh2.StreamRef, _ zh2.DataChunk, _ bool) {
+		if s.ID() != 7 || len(requests) != 3 {
+			t.Fatalf("DATA on %d after %d requests", s.ID(), len(requests))
+		}
+		for _, r := range requests[:2] {
+			if err := r.Reset(zh2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := requests[2].SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rt, _ := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Core: opts}, nil)
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	e := zh2.NewHpackEncoder(4096)
+	fields := []zh2.Header{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}}
+	for _, id := range []uint32{3, 5, 7} {
+		flags := uint8(zh2.FlagEndHeaders)
+		if id != 7 {
+			flags |= zh2.FlagEndStream
+		}
+		peerInput(t, peer, zh2.FrameHeaders, flags, id, e.Encode(nil, fields))
+	}
+	peerInput(t, peer, zh2.FrameData, 0, 7, []byte("x"))
+	for _, want := range []struct {
+		kind uint8
+		id   uint32
+	}{
+		{zh2.FrameWindowUpdate, 0}, {zh2.FrameRSTStream, 1}, {zh2.FrameWindowUpdate, 7},
+		{zh2.FrameHeaders, 5}, {zh2.FrameRSTStream, 3},
+	} {
+		if f := peerOutput(t, rt, peer); f.Type != want.kind || f.StreamID != want.id {
+			t.Fatalf("want type %d on %d, got %+v", want.kind, want.id, f)
+		}
 	}
 }
 

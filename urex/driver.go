@@ -33,11 +33,30 @@ func (b *Binding) canResume(c *connection) bool {
 		c.resumeDenied = true
 		if !c.revoked {
 			c.core.Revoke(err)
-			_ = b.stream.Abort(c.endpoint)
-			c.revoked = true
+			b.abort(c)
 		}
 	}
 	return !c.revoked
+}
+
+// After a refused borrow, make settled records available before any
+// resident can claim another one. A pending receipt keeps its policy
+// check next to the parser in step.
+func (b *Binding) settleSharedRecords() {
+	conns := b.conns
+	for i := int(b.first); i < len(conns); i = nextResident(conns, i) {
+		c := &conns[i]
+		if c.receipt == (urex.Receipt{}) {
+			continue
+		}
+		if _, ok := c.releasedResult(); !ok {
+			continue
+		}
+		if c.revoked {
+			c.core.Abort(c.core.Err())
+		}
+		b.settleReceipt(c, false)
+	}
 }
 
 func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
@@ -47,11 +66,35 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 		b.reject[i] = urex.Endpoint{}
 	}
 	b.rejectN = 0
-	for i := 0; i < len(b.conns); i++ {
-		c := &b.conns[i]
-		if !c.used {
-			continue
+	// Retirement can trim either end during a wrapped turn. Keep the
+	// original physical slot numbers for record priority and retirement.
+	conns := b.conns
+	start := int(b.first)
+	width := len(conns) - start
+	if b.waitSlot != 0 && !stopping {
+		if slot := int(b.waitSlot) - 1; slot >= start && slot < len(conns) {
+			if conns[slot].used {
+				start = slot
+			} else {
+				// A departed waiter can be inside a gap. Only follow
+				// links from a known resident.
+				for start < slot {
+					start = nextResident(conns, start)
+				}
+			}
 		}
+		b.waitSlot = 0
+		b.settleSharedRecords()
+	}
+	for offset := 0; offset < width; {
+		i := start + offset
+		if i >= len(conns) {
+			i -= width
+		}
+		// Retiring i can merge the gaps on either side. Save its
+		// successor while i is still the left neighbor.
+		offset += nextResident(conns, i) - i
+		c := &conns[i]
 		if stopping || c.revoked {
 			c.core.Abort(c.core.Err())
 		} else if !c.started && b.canResume(c) {
@@ -59,10 +102,7 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			c.started = true
 		}
 		if c.receipt != (urex.Receipt{}) {
-			if !stopping && !c.revoked {
-				b.canResume(c)
-			}
-			c.settleReceipt()
+			b.settleReceipt(c, stopping)
 		}
 		// A pending receipt keeps the check above. Settling it can run
 		// OnComplete, which may change policy before the next parser quantum.
@@ -81,7 +121,7 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			}
 			c.core.Tick(now)
 			if !c.core.Closed() && !c.drainEndRequested && !c.outputEnd && c.receipt == (urex.Receipt{}) {
-				b.write(c)
+				b.write(i)
 			}
 			if c.input.size == 0 || c.core.Err() != nil {
 				drained := c.core.Drained()
@@ -101,35 +141,37 @@ func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 			c.core.Abort(cause)
 			c.releaseOutput(cause)
 			if !c.revoked {
-				_ = b.stream.Abort(c.endpoint)
-				c.revoked = true
+				b.abort(c)
 			}
 			c.core.NotifyClosed()
 			if c.core.Retired() && c.receipt == (urex.Receipt{}) {
-				c.used = false
-				end := len(b.conns)
-				for end > 0 && !b.conns[end-1].used {
-					end--
-				}
-				b.conns = b.conns[:end]
+				b.retire(i)
+				continue
 			}
 		}
-		if c.used {
-			state.Retired = false
-			if !c.core.Closed() && !c.revoked && !stopping {
-				deadline := c.core.Deadline()
-				if !deadline.IsZero() && (state.Deadline.IsZero() || deadline.Before(state.Deadline)) {
-					state.Deadline = deadline
-				}
+		state.Retired = false
+		if !c.core.Closed() && !c.revoked && !stopping {
+			deadline := c.core.Deadline()
+			if !deadline.IsZero() && (state.Deadline.IsZero() || deadline.Before(state.Deadline)) {
+				state.Deadline = deadline
 			}
 		}
 	}
 	return state
 }
 
-func (c *connection) settleReceipt() {
+func (c *connection) releasedResult() (urex.SendResult, bool) {
 	result, ok := c.receipt.Observe()
-	if ok && result.Done && result.Released {
+	return result, ok && result.Done && result.Released
+}
+
+// A closed core can still own an accepted write. Only a live core needs
+// permission to resume. Both must account for the final host result.
+func (b *Binding) settleReceipt(c *connection, stopping bool) {
+	if !stopping && !c.revoked && !c.core.Closed() {
+		b.canResume(c)
+	}
+	if result, ok := c.releasedResult(); ok {
 		if c.resumeDenied && result.Err == urex.ErrClosed {
 			// Host release fixes the final byte count after a policy stop.
 			result.Err = c.core.Err()
@@ -156,7 +198,8 @@ func (c *connection) releaseOutput(cause error) {
 	}
 }
 
-func (b *Binding) write(c *connection) {
+func (b *Binding) write(slot int) {
+	c := &b.conns[slot]
 	out, err := c.core.NextOutput()
 	if err != nil {
 		return
@@ -183,11 +226,17 @@ func (b *Binding) write(c *connection) {
 	c.inPolicyCall = true
 	err = b.submitRecord(c, out)
 	c.finishPolicyCall(err)
-	if err == urex.ErrClosed && !c.revoked {
+	if err == iox.ErrWouldBlock {
+		// A refused TrySend still owns its record. Only a failed borrow
+		// needs a turn at the next shared capacity return.
+		if b.waitSlot == 0 && len(b.conns) > 1 && c.record == (urex.Record{}) {
+			b.waitSlot = uint16(slot + 1)
+		}
+	} else if err == urex.ErrClosed && !c.revoked {
 		// End can close admission before ByteStream delivers its output-end hook.
 		c.core.OutputEnd()
 		c.releaseOutput(nil)
-	} else if err != nil && err != iox.ErrWouldBlock {
+	} else if err != nil {
 		c.core.Abort(err)
 	}
 }
@@ -221,7 +270,7 @@ func (b *Binding) submitRecord(c *connection, out zh2.Output) error {
 		}
 		return err
 	}
-	_ = out.Accept()
+	_ = out.AcceptAfterInput(c.input.size)
 	c.output, c.receipt, c.record = out, receipt, urex.Record{}
 	return nil
 }

@@ -43,6 +43,54 @@ func TestExtendedConnectAdvertisement(t *testing.T) {
 	}
 }
 
+func TestWithdrawnResetSlot(t *testing.T) {
+	for _, slots := range []int{1, 2} {
+		wakes := 0
+		c := core(t, zh2.ClientRole, zh2.Options{
+			Streams: slots, Commands: 1, OnComplete: returning(t),
+			Wake: func() { wakes++ },
+		})
+		peerLimit(t, c, 1)
+		s, _, err := c.Request(requestFields, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outputs(t, c)
+		if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+			t.Fatal(err)
+		}
+		out, err := c.NextOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame := bytes.Clone(out.Bytes())
+		if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, s.ID(), []byte{0x88})); err != nil {
+			t.Fatal(err)
+		}
+		// Peer capacity has returned. The output borrow still owns the old slot.
+		next, _, err := c.Request(requestFields, true)
+		if slots == 1 && err != iox.ErrWouldBlock || slots == 2 && err != nil {
+			t.Fatalf("admission with %d slots: %v", slots, err)
+		}
+		if ready, err := out.Ready(); ready || err != zh2.ErrStreamReset || !bytes.Equal(out.Bytes(), frame) {
+			t.Fatal("reset borrow changed")
+		}
+		wakes = 0
+		if err := out.Discard(); err != nil || wakes == 0 || s.Valid() {
+			t.Fatalf("discard: %v, wakes %d, old stream valid %t", err, wakes, s.Valid())
+		}
+		if slots == 1 {
+			next, _, err = c.Request(requestFields, true)
+		}
+		if err != nil || next.ID() != 3 || !next.Valid() {
+			t.Fatalf("sibling after discard: %d, %v", next.ID(), err)
+		}
+		if frames := outputs(t, c); len(frames) != 1 || frames[0].Type != zh2.FrameHeaders || frames[0].StreamID != 3 {
+			t.Fatalf("unexpected wire output %v", frames)
+		}
+	}
+}
+
 func TestPreparedOpeningLosesPeerCapacity(t *testing.T) {
 	c := core(t, zh2.ClientRole, zh2.Options{})
 	peerLimit(t, c, 1)
@@ -83,6 +131,49 @@ func TestPreparedOpeningLosesPeerCapacity(t *testing.T) {
 	if len(ids) != 1 || ids[0] != 1 {
 		t.Fatalf("openings after resumption: %v", ids)
 	}
+	if result, ok := ticket.Observe(); !ok || !result.Done || result.Err != nil {
+		t.Fatalf("resumed ticket: %+v, %t", result, ok)
+	}
+}
+
+func TestPreparedOpeningInLastCommandSlot(t *testing.T) {
+	const slots = 65535
+	c := core(t, zh2.ClientRole, zh2.Options{
+		Streams: 2, Commands: slots, CommandBytes: 1, Loans: 1,
+		HeaderFields: 4, HeaderBytes: 192, HeaderBlockBytes: 256,
+	})
+	peerLimit(t, c, 1)
+	outputs(t, c)
+	// Keep every ticket except the last one after withdrawing an
+	// unopened request and its queued DATA.
+	first, _, err := c.Request(requestFields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range slots - 2 {
+		if _, err := first.SendData(nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	next, ticket, err := c.Request(requestFields, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := borrowScheduledFrame(t, c, zh2.FrameHeaders, next.ID(), 0)
+	peerLimit(t, c, 0)
+	if ready, err := out.Ready(); ready || err != nil {
+		t.Fatalf("withdrawn opening: ready=%t err=%v", ready, err)
+	}
+	if err := out.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	peerLimit(t, c, 1)
+	admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	admitScheduledFrame(t, c, zh2.FrameHeaders, next.ID(), 0)
 	if result, ok := ticket.Observe(); !ok || !result.Done || result.Err != nil {
 		t.Fatalf("resumed ticket: %+v, %t", result, ok)
 	}

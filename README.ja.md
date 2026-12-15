@@ -92,6 +92,8 @@ server := zh2.Options{
 
 受理された書き込みにはそれぞれチケットが発行されます。ローカルの書き込みが終わると `OnComplete` がチケットを返却し、その枠を再利用できます。`GET /healthz` の応答にはヘッダーと本文で 1 枚ずつ使います。書き込みをキューに追加できなければ、このサービスは該当するストリームをリセットします。
 
+パスを選ぶ前にサイトを確認するには、`route.Apply` で[リクエストハンドラーをラップ](docs/native.md#routing-a-server-request)します。ミドルウェアは最初のヘッダーを受け取ったときに一度だけ実行されます。DATA とトレーラーは引き続きそのストリームのコールバックに届きます。
+
 ハンドラーを組み込むには、`code.hybscloud.com/zh2` と `code.hybscloud.com/urex` をそれぞれのパッケージ名で、`code.hybscloud.com/zh2/urex` を `h2urex` という別名でインポートします。
 
 ```go
@@ -120,7 +122,7 @@ curl --http2-prior-knowledge -i http://127.0.0.1:8080/healthz
 
 ### urex クライアントからサーバーを確認する
 
-今度はクライアントから `HEAD /healthz` でこのエンドポイントを確認します。`addr` にサーバーのアドレス（例 `127.0.0.1:8080`）を設定し、`context` と `strconv` をインポートします。このチェックには 1 本の接続を使います。サーバーから最初の SETTINGS フレームが届くと `OnReady` がリクエストを発行し、応答は `OnHeaders` に届きます。`103 Early Hints` を受け取ったときは最終ステータスを待ちます。
+urex クライアントからも `HEAD /healthz` で同じサーバーを確認できます。`addr` にサーバーのアドレス（例 `127.0.0.1:8080`）を設定し、`context` と `strconv` をインポートします。接続は 1 本だけ使います。サーバーから最初の SETTINGS フレームが届くと、`OnReady` がリクエストを送信します。`OnHeaders` は `103 Early Hints` を読み飛ばし、最終ステータスを保存します。応答はその時点で終わることも、後から届く空の DATA フレームなどで終わることもあります。
 
 ```go
 request := []zh2.Header{
@@ -132,13 +134,15 @@ request := []zh2.Header{
 var (
 	status     int
 	requestErr error
-	ended      bool
+	complete   bool
+	stopped    bool
 )
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
 		_, _, requestErr = c.Request(request, true)
 	},
-	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+		complete = end
 		for _, field := range fields {
 			if field.Name != ":status" {
 				continue
@@ -149,8 +153,9 @@ client := zh2.Options{
 			return
 		}
 	},
-	OnReset: func(zh2.StreamRef, uint32) { ended = true },
-	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnData:  func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
+	OnReset: func(zh2.StreamRef, uint32) { stopped = true },
+	OnClose: func(*zh2.Conn, error) { stopped = true },
 	OnComplete: func(t zh2.Ticket) {
 		result, _ := t.Observe()
 		requestErr = result.Err
@@ -174,7 +179,7 @@ handler := binding.Middleware()(&events)
 
 `handler` と設定済みのオプションを `urex.NewRuntime` に渡します。`Start` が成功したら、`runtime.Connect("tcp4", addr)` の戻り値でエラーを確認し、同じ goroutine で `Poll` を呼びます。チェックには期限を設け、`Poll` が `iox.ErrWouldBlock` を返したらバックオフし、処理を続行できないエラーは呼び出し元に返します。
 
-ストリームのリセット後や接続の終了後も、まず `status` を確認します。期待する値は `/healthz` なら `200`、`/ping` なら `204` です。`status` がゼロの間は、トランスポートのエラー（`transportErr`）、再試行できないリクエストエラー（`requestErr`）、ストリームのリセットや接続終了（`ended`）のいずれかでチェックを終了します。
+まず `complete` を確認します。`true` なら、その後にストリームがリセットされたり接続が閉じたりしても `status` を読み取ります。期待する値は `/healthz` なら `200`、`/ping` なら `204` です。応答の完了前にトランスポートエラー（`transportErr`）、再試行できないリクエストエラー（`requestErr`）、ストリームのリセットや接続終了（`stopped`）が発生した場合は、応答を未完了としてチェックを終了します。
 
 接続が有効な間に `iox.ErrWouldBlock` で拒否されたリクエストを再試行するには、`OnReady` で `binding.Endpoint(c)` から取得したエンドポイントを保存し、空きができたらそのエンドポイントで `binding.Request` を呼びます。1 本の接続で複数のリクエストを扱う場合は、`StreamRef` ごとに結果を保存します。[1 本の接続で 2 件のリクエストを扱う例](docs/native.md#waiting-for-a-response)
 
@@ -188,7 +193,7 @@ handler := binding.Middleware()(&events)
 | 入力バイトを渡し、入力の終了を通知する | `Input`, `InputEnd` |
 | リクエストを開始する、応答する、ストリームをリセットする | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
 | ローカルの書き込み結果を読み、使用枠を解放する | `Ticket.Observe`, `Ticket.Return` |
-| 出力をトランスポートに渡し、進捗を報告する | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| 出力をトランスポートに渡し、進捗を報告する | `NextOutput`, `Output.Ready`, `Accept`, `AcceptAfterInput`, `Advance`, `Discard` |
 | コールバック後も DATA を保持し、使用後に返却する | `DataChunk.Retain`, `DataLoan.Return` |
 | 接続をドレイン、中止、再利用する | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
 | ストリームの受理時、データの配信時、出力の再開時に検査する | `Options.Check` |
@@ -197,11 +202,11 @@ handler := binding.Middleware()(&events)
 
 ## 入出力とデータの保持
 
-`Input(p, quantum)` は消費したバイト数を返します。`iox.ErrMore` なら次の処理で `p[n:]` を渡し、`iox.ErrWouldBlock` なら次の入力を待ちます。渡したバイト列が HEADERS フレームの末尾でちょうど尽きた場合、ヘッダーブロックが CONTINUATION 待ちでも `Input` は `nil` を返すことがあります。
+`Input(p, quantum)` は消費したバイト数を返します。コールバックで接続を中止する可能性がある場合は、先に `Conn.Closed()` を確認し、接続が閉じていれば入力処理を終了します。`iox.ErrMore` なら次の処理で `p[n:]` を渡し、`iox.ErrWouldBlock` なら次の入力を待ちます。渡したバイト列が HEADERS フレームの末尾でちょうど尽きた場合、ヘッダーブロックが CONTINUATION 待ちでも `Input` は `nil` を返すことがあります。
 
 ヘッダーフィールドと DATA は、それぞれのコールバックの実行中だけ借用できます。後で必要なヘッダーはコピーしてください。`DataChunk.Retain` は DATA を別の領域にコピーするため、トランスポートの入力バッファは制御フレームの受信に使えます。借用した DATA は、ストリームのリセット後や接続の終了後も必ず一度だけ返却します。
 
-出力を直接扱う場合は、トランスポートに渡す直前に `Output.Ready` を確認します。トランスポートが受理したら `Accept`、そのバイト列を解放したら `Advance(n, err)` を呼びます。新しい SETTINGS により未送信の DATA フレームを送れなくなった場合は、`Discard` で出力を制御フレームに譲れます。DATA コマンドはキューに残ります。[コアの実行契約](docs/core.md)
+出力を直接扱う場合は、送信の直前に `Output.Ready` を確認します。トランスポートが受理したら `Accept` を呼びます。受信済みのデータが入力キューに残っている場合は、代わりに未読バイト数を `AcceptAfterInput(pending)` に渡します。トランスポートが送信バイト列を解放したら `Advance(n, err)` を呼びます。新しい SETTINGS により未送信の DATA フレームを送れなくなった場合は、`Discard` で出力を制御フレームに譲れます。DATA コマンドはキューに残ります。[コアの実行契約](docs/core.md)
 
 ## CONNECT とシャットダウン
 

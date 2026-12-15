@@ -16,6 +16,9 @@ func FuzzCoreInput(f *testing.F) {
 	f.Add(prefix, uint8(1))
 	f.Add(append(append([]byte(nil), prefix...), fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)...), uint8(17))
 	f.Add(append(append([]byte(nil), prefix...), wire(zh2.FrameHeaders, zh2.FlagEndHeaders, 1, []byte{0xff, 0xff, 0xff})...), uint8(9))
+	// The two-frame budget leaves DATA for the next turn.
+	request := append(append([]byte(nil), prefix...), fieldsWire(1, zh2.FlagEndHeaders, requestFields)...)
+	f.Add(append(request, wire(zh2.FrameData, zh2.FlagEndStream, 1, []byte("x"))...), uint8(255))
 	f.Fuzz(func(t *testing.T, data []byte, fragment uint8) {
 		if len(data) > 1<<17 {
 			return
@@ -24,17 +27,18 @@ func FuzzCoreInput(f *testing.F) {
 			_, _ = s.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true)
 		}})
 		for len(data) > 0 {
-			n, err := c.Input(data[:min(len(data), int(fragment)+1)], 2)
-			if n < 0 || n > len(data) {
-				t.Fatal("invalid prefix")
+			part := data[:min(len(data), int(fragment)+1)]
+			n, err := c.Input(part, 2)
+			if n < 0 || n > len(part) {
+				t.Fatalf("consumed %d of %d offered bytes", n, len(part))
 			}
 			data = data[n:]
 			outputs(t, c)
 			if err != nil && err != iox.ErrMore && err != iox.ErrWouldBlock {
 				break
 			}
-			if n == 0 {
-				t.Fatal("live input without progress")
+			if n == 0 || (err == iox.ErrMore) != (n < len(part)) {
+				t.Fatalf("live input consumed %d of %d bytes with %v", n, len(part), err)
 			}
 		}
 		c.InputEnd()

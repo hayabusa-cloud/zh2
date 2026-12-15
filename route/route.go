@@ -3,7 +3,8 @@
 // license that can be found in the LICENSE file.
 
 // Package route exposes the request target in a zh2 server's OnHeaders callback.
-// Select an operation once, then use its StreamRef for subsequent DATA and trailers.
+// Use Opening directly in OnHeaders or compose handlers at setup with Apply.
+// Use the StreamRef to match subsequent DATA and trailers to the request.
 package route
 
 import "code.hybscloud.com/zh2"
@@ -69,6 +70,10 @@ func (t Target) value(pos uint8) string {
 	}
 	return t.fields[pos-1].Value
 }
+
+// Fields returns the original request fields, including pseudo-fields.
+// The slice and its contents are read-only and expire when OnHeaders returns.
+func (t Target) Fields() []zh2.Header { return t.fields[:len(t.fields):len(t.fields)] }
 
 // Method returns the original method token.
 func (t Target) Method() string { return t.value(t.method) }

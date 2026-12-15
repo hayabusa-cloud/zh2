@@ -9,12 +9,11 @@ import "code.hybscloud.com/iox"
 type dataSlot struct {
 	data             []byte
 	generation       uint64
-	used             bool
-	nextFree         uint16
-	stream           int
-	streamGeneration uint64
 	n                int
+	streamID         uint32
 	credit           int32
+	stream, nextFree uint16
+	used             bool
 }
 
 // DataChunk is a callback-scoped DATA borrow. Retain copies it into separate
@@ -32,7 +31,9 @@ func (d DataChunk) Bytes() []byte { return d.data[:len(d.data):len(d.data)] }
 
 // Retain admits at most one loan per callback. After the callback returns,
 // Retain reports [ErrStale], including when the connection core is reused.
-// On pressure, the caller can still consume or copy the chunk during the callback.
+// If the loan pool is full, Retain returns [iox.ErrWouldBlock]. Before
+// OnData returns, consume or copy the chunk, or return a loan you have
+// finished reading and retry Retain on this chunk.
 func (d DataChunk) Retain() (DataLoan, error) {
 	c := d.conn
 	if c == nil || d.parent != c.generation || d.borrow != c.borrow || c.borrowRetained {
@@ -46,8 +47,8 @@ func (d DataChunk) Retain() (DataLoan, error) {
 	c.freeLoan = x.nextFree
 	x.used, x.generation = true, x.generation+1
 	c.holds++
-	x.n, x.credit, x.stream = copy(x.data, d.data), d.credit, int(d.stream)
-	x.streamGeneration = c.streams[d.stream].generation
+	x.n, x.credit, x.stream = copy(x.data, d.data), d.credit, d.stream
+	x.streamID = c.streams[d.stream].stream.ID
 	c.borrowRetained = true
 	return DataLoan{c, c.generation, x.generation, i}, nil
 }
@@ -95,12 +96,14 @@ func (d DataLoan) Return() error {
 		x.nextFree = c.freeLoan
 		c.freeLoan = uint16(d.slot)
 	}
-	if c.Closed() {
-		c.wake()
+	if c.Closed() || x.credit == 0 {
+		// Releasing storage wakes the owner. Only a live, positive
+		// charge can make a WINDOW_UPDATE eligible.
+		c.notifyOwner()
 		return nil
 	}
-	stream := x.stream
-	if c.streams[stream].generation != x.streamGeneration {
+	stream := int(x.stream)
+	if c.streams[stream].stream.ID != x.streamID {
 		stream = -1
 	}
 	c.returnCredit(stream, x.credit)
@@ -112,8 +115,78 @@ func (c *Conn) returnCredit(stream int, credit int32) {
 		return
 	}
 	c.credit += credit
-	if stream >= 0 && c.streams[stream].stream.canRecvData() {
-		c.streams[stream].credit += credit
+	if stream >= 0 && credit > 0 && c.streams[stream].stream.canRecvData() {
+		s := &c.streams[stream]
+		if s.credit == 0 {
+			c.credits.Add(stream)
+		}
+		s.credit += credit
 	}
 	c.wake()
+}
+
+// takeCredit moves the accumulated grant to a prepared update or retires
+// it when the receive direction closes.
+func (c *Conn) takeCredit(i int) int32 {
+	s := &c.streams[i]
+	credit := s.credit
+	if credit > 0 {
+		c.credits.Remove(i)
+		s.credit = 0
+	}
+	return credit
+}
+
+// A WINDOW_UPDATE cannot authorize DATA that already started arriving.
+// Store the distance from the previous grant, or from the current frame
+// start for the head. Grants at the same input position have zero gap.
+type receiveGrant struct {
+	gap    uint
+	id     uint32
+	credit int32
+	stream int
+}
+
+func (c *Conn) deferCredit(x *outputState, pending int) {
+	older := uint(c.inputN) + uint(pending)
+	// The single output borrow reserves a place until first acceptance.
+	i := c.grantHead + c.grantCount
+	if i >= len(c.grants) {
+		i -= len(c.grants)
+	}
+	g := &c.grants[i]
+	*g = receiveGrant{gap: older - c.grantTail, stream: x.stream, credit: x.credit}
+	if x.stream >= 0 {
+		g.id = c.streams[x.stream].stream.ID
+	}
+	c.grantTail = older
+	c.grantCount++
+}
+
+// A frame spends the windows at its first byte. Only its successor may
+// spend grants passed while consuming the frame, including its header.
+func (c *Conn) advanceGrants(n uint) {
+	full := c.grantCount == len(c.grants)
+	c.grantTail -= min(c.grantTail, n)
+	for c.grantCount > 0 {
+		g := &c.grants[c.grantHead]
+		if g.gap > n {
+			g.gap -= n
+			break
+		}
+		n -= g.gap
+		if g.stream < 0 {
+			c.recvWindow += g.credit
+		} else if s := &c.streams[g.stream]; s.used && s.stream.ID == g.id && s.stream.canRecvData() {
+			s.stream.RecvWindow.size += g.credit
+		}
+		c.grantCount--
+		c.grantHead++
+		if c.grantHead == len(c.grants) {
+			c.grantHead = 0
+		}
+	}
+	if full && c.grantCount < len(c.grants) && (c.credit > 0 || !c.credits.IsEmpty()) {
+		c.wake()
+	}
 }

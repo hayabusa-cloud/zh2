@@ -95,3 +95,42 @@ func BenchmarkOpening(b *testing.B) {
 		})
 	}
 }
+
+func healthSite(next route.Handler) route.Handler {
+	return func(s zh2.StreamRef, target route.Target, end bool) {
+		if site, _ := target.Authority(); site == "example.test" {
+			next(s, target, end)
+		}
+	}
+}
+
+func BenchmarkOpeningHandlers(b *testing.B) {
+	stream, fields := openRequest(b)
+	var hits int
+	serve := func(s zh2.StreamRef, target route.Target, end bool) {
+		if s == stream && !end && target.Method() == "GET" && target.RawPath() == "/healthz?live" {
+			hits++
+		}
+	}
+	direct := func(s zh2.StreamRef, fields []zh2.Header, end bool) {
+		if s.Connection().Role() == zh2.ServerRole {
+			if target, ok := route.Opening(fields); ok {
+				if site, _ := target.Authority(); site == "example.test" {
+					serve(s, target, end)
+				}
+			}
+		}
+	}
+	run := func(b *testing.B, onHeaders func(zh2.StreamRef, []zh2.Header, bool)) {
+		hits = 0
+		b.ReportAllocs()
+		for b.Loop() {
+			onHeaders(stream, fields, false)
+		}
+		if hits != b.N {
+			b.Fatalf("got %d handler calls, want %d", hits, b.N)
+		}
+	}
+	b.Run("direct", func(b *testing.B) { run(b, direct) })
+	b.Run("wrapped", func(b *testing.B) { run(b, route.Apply(serve, healthSite).Wrap(nil)) })
+}

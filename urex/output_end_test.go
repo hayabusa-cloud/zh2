@@ -126,6 +126,65 @@ func TestNativeOutputEndSettlesCommands(t *testing.T) {
 	}
 }
 
+func TestNativeOutputEndFromHeaderCompletion(t *testing.T) {
+	var stream zh2.StreamRef
+	var headers, body zh2.Ticket
+	var endOutput func() error
+	var completed int
+	rt, binding := native(t, zh2.Options{
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+		OnComplete: func(ticket zh2.Ticket) {
+			if ticket == headers {
+				if err := endOutput(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			completed++
+		},
+	})
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return stream.Valid() })
+	endpoint, ok := binding.Endpoint(stream.Connection())
+	if !ok {
+		t.Fatal("missing endpoint")
+	}
+	opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The transport refuses new writes before its end notification arrives.
+	endOutput = func() error { return opts.Stream.End(endpoint, urex.Output) }
+	headers, err = stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = stream.SendData([]byte("queued"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := peerOutput(t, rt, peer)
+	if response.Type != zh2.FrameHeaders || response.StreamID != 1 {
+		t.Fatalf("expected response HEADERS, got %+v", response)
+	}
+	if n := pollPeer(t, rt, func() (int64, error) { return io.Copy(io.Discard, peer) }); n != 0 {
+		t.Fatalf("received %d bytes after HEADERS", n)
+	}
+	if r, ok := headers.Observe(); !ok || !r.Done || r.Err != nil || r.WireWritten != zh2.FrameSize(len(response.Payload)) {
+		t.Fatalf("headers: %+v", r)
+	}
+	if r, ok := body.Observe(); !ok || !r.Done || r.Err != zh2.ErrClosed || r.WireWritten != 0 || completed != 2 {
+		t.Fatalf("body: %+v, completions=%d", r, completed)
+	}
+	if headers.Return() != nil || body.Return() != nil {
+		t.Fatal("unsettled tickets")
+	}
+}
+
 func TestNativePeerDrainAfterOutputEnd(t *testing.T) {
 	var stream zh2.StreamRef
 	var closeCause error
@@ -191,7 +250,16 @@ func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
 		{"one block after reset", 16384, true, zh2.ErrStreamReset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy := outputPolicy(t, 1)
+			var core *zh2.Conn
+			policy := outputPolicy(t, 1, urex.PolicyRule[struct{}]{
+				At: urex.ResumeFrontier,
+				Check: func(urex.PolicyView[struct{}]) bool {
+					if core != nil && core.Closed() {
+						t.Error("resume check after output end closed the core")
+					}
+					return true
+				},
+			})
 			var stream zh2.StreamRef
 			rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Policy: policy, Check: policy.Check,
 				Core: zh2.Options{OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s }},
@@ -217,7 +285,7 @@ func TestNativeOutputEndAccountsLastReceipt(t *testing.T) {
 			if err := head.Return(); err != nil {
 				t.Fatal(err)
 			}
-			core := stream.Connection()
+			core = stream.Connection()
 			ep, ok := binding.Endpoint(core)
 			if !ok {
 				t.Fatal("missing native endpoint")

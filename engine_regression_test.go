@@ -96,6 +96,40 @@ func rawServer(t testing.TB, opts zh2.Options) *zh2.Conn {
 	return c
 }
 
+func TestServerPrefaceFailurePreservesConsumedPrefix(t *testing.T) {
+	c := core(t, zh2.ServerRole, zh2.Options{})
+	if err := c.Start(); err != zh2.ErrInvalidTransition {
+		t.Fatalf("second Start returned %v", err)
+	}
+	p := bytes.Clone(zh2.ClientPreface)
+	if n, err := c.Input(p, 0); n != 0 || err != zh2.ErrOptions {
+		t.Fatalf("zero frame budget: consumed=%d err=%v", n, err)
+	}
+	p[5] = '!'
+	if n, err := c.Input(p, 1); n != 5 || err != zh2.ErrProtocolError || !c.Closed() {
+		t.Fatalf("bad preface: consumed=%d err=%v closed=%t", n, err, c.Closed())
+	}
+	if n, err := c.Input(p[5:], 1); n != 0 || err != zh2.ErrClosed || c.Err() != zh2.ErrProtocolError {
+		t.Fatalf("closed input: consumed=%d err=%v cause=%v", n, err, c.Err())
+	}
+	if err := c.Drain(time.Time{}); err != zh2.ErrClosed || !c.Retired() {
+		t.Fatalf("drain after refusal: err=%v retired=%t", err, c.Retired())
+	}
+}
+
+func TestContinuationRequiredAcrossInputCalls(t *testing.T) {
+	c := rawServer(t, zh2.Options{})
+	if err := input(t, c, fieldsWire(1, 0, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	if err := input(t, c, wire(zh2.FramePing, 0, 0, []byte("abcdefgh"))); err != zh2.ErrFieldBlockInterleave {
+		t.Fatalf("interleaved PING: %v", err)
+	}
+	if frames := outputs(t, c); len(frames) != 1 || frames[0].Type != zh2.FrameGoAway || !c.Closed() {
+		t.Fatalf("expected only GOAWAY, got %v", frames)
+	}
+}
+
 func TestCoreWireErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -142,6 +176,97 @@ func TestCoreWireErrors(t *testing.T) {
 				t.Fatal("fatal GOAWAY did not close")
 			}
 		})
+	}
+}
+
+// A new frame can start less than nine payload bytes after the previous
+// one. The guard still sees the whole pending body on every partial send.
+func TestDataWithShortGrants(t *testing.T) {
+	var stream zh2.StreamRef
+	var pending []byte
+	checks := 0
+	c := rawServer(t, zh2.Options{
+		Commands: 2, CommandBytes: 257, HeaderBytes: 256, HeaderBlockBytes: 256,
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+		Check: func(e zh2.Event) error {
+			if e.Frontier == zh2.ResumeFrontier && len(e.Data) > 0 {
+				checks++
+				if !bytes.Equal(e.Data, pending) || cap(e.Data) != len(pending) {
+					t.Fatalf("resume saw %x, want %x", e.Data, pending)
+				}
+			}
+			return nil
+		},
+	})
+	feed := func(p []byte) {
+		t.Helper()
+		if err := input(t, c, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feed(wire(zh2.FrameSettings, 0, 0, zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsInitialWindowSize, Value: 0}})))
+	feed(fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields))
+	head, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, 257)
+	for i := range body {
+		body[i] = byte(1 + i%251)
+	}
+	pending = bytes.Clone(body)
+	ticket, err := stream.SendData(body, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(body)
+	if frames := outputs(t, c); len(frames) != 2 || frames[0].Type != zh2.FrameSettings || frames[1].Type != zh2.FrameHeaders {
+		t.Fatal(frames)
+	}
+	if err := head.Return(); err != nil {
+		t.Fatal(err)
+	}
+	var written int
+	grants := []int{1, 2, 3, 5, 8, 9, 10, 219}
+	for _, n := range grants {
+		feed(wire(zh2.FrameWindowUpdate, 0, 1, zh2.EncodeWindowUpdate(uint32(n))))
+		out := borrowScheduledFrame(t, c, zh2.FrameData, 1, 0)
+		var flags uint8
+		if n == len(pending) {
+			flags = zh2.FlagEndStream
+		}
+		want := wire(zh2.FrameData, flags, 1, pending[:n])
+		if got := out.Bytes(); !bytes.Equal(got, want) || cap(got) != len(want) {
+			t.Fatalf("grant %d produced %x, want %x", n, got, want)
+		}
+		if err := out.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Advance(len(want)-1, nil); err != iox.ErrWouldBlock {
+			t.Fatal(err)
+		}
+		next, err := c.NextOutput()
+		if err != nil || next != out || !bytes.Equal(next.Bytes(), pending[n-1:n]) {
+			t.Fatalf("last byte of grant %d changed, err=%v", n, err)
+		}
+		if ready, err := next.Ready(); !ready || err != nil {
+			t.Fatalf("last byte ready=%t err=%v", ready, err)
+		}
+		if err := next.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		if err := next.Advance(1, nil); err != nil {
+			t.Fatal(err)
+		}
+		pending = pending[n:]
+		written += len(want)
+	}
+	r, ok := ticket.Observe()
+	if !ok || !r.Done || r.Err != nil || r.Written != len(body) || r.WireWritten != written || checks != 2*len(grants) {
+		t.Fatalf("result %+v, valid=%t, checks=%d", r, ok, checks)
+	}
+	if err := ticket.Return(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -514,29 +639,37 @@ func TestCoreCommandCapacityAndGuardOrder(t *testing.T) {
 
 func TestCoreGuardAtActualEdges(t *testing.T) {
 	deny := errors.New("denied")
+	// Borrow prefixes of larger buffers at admission. Resume checks see
+	// the command slot, which also has spare capacity.
+	headers := make([]zh2.Header, len(requestFields), len(requestFields)+1)
+	copy(headers, requestFields)
+	data := []byte("payload")[:4]
 	blocked := zh2.RequestFrontier
 	c := core(t, zh2.ClientRole, zh2.Options{Check: func(e zh2.Event) error {
+		if len(e.Headers) != cap(e.Headers) || len(e.Data) != cap(e.Data) {
+			t.Fatalf("frontier %v exposed headers %d/%d and data %d/%d", e.Frontier, len(e.Headers), cap(e.Headers), len(e.Data), cap(e.Data))
+		}
 		if e.Frontier == blocked {
 			return deny
 		}
 		return nil
 	}})
-	if _, _, err := c.Request(requestFields, true); err != deny {
+	if _, _, err := c.Request(headers, true); err != deny {
 		t.Fatal(err)
 	}
 	blocked = zh2.ReceiveDataFrontier
-	s, ticket, err := c.Request(requestFields, false)
+	s, ticket, err := c.Request(headers, false)
 	if err != nil || s.ID() != 1 {
 		t.Fatal("rejection consumed stream ID")
 	}
 	outputs(t, c)
 	_ = ticket.Return()
 	blocked = zh2.SendDataFrontier
-	if _, err = s.SendData([]byte("secret"), false); err != deny {
+	if _, err = s.SendData(data, false); err != deny {
 		t.Fatal(err)
 	}
 	blocked = zh2.ReceiveDataFrontier
-	ticket, err = s.SendData([]byte("secret"), false)
+	ticket, err = s.SendData(data, false)
 	if err != nil {
 		t.Fatal(err)
 	}

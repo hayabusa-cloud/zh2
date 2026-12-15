@@ -109,6 +109,46 @@ func TestCoreInformationalAndTrailers(t *testing.T) {
 	}
 }
 
+func TestRejectedResponseSectionsPreserveAdmission(t *testing.T) {
+	var stream zh2.StreamRef
+	c := rawServer(t, zh2.Options{Commands: 1, OnComplete: returning(t),
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+	})
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(field zh2.Header, want error) {
+		t.Helper()
+		if ticket, err := stream.SendHeaders([]zh2.Header{field}, true); err != want || ticket != (zh2.Ticket{}) {
+			t.Fatalf("field %+v returned ticket %v and error %v, want %v", field, ticket, err, want)
+		}
+	}
+	refuse(zh2.Header{Name: ":status", Value: "101"}, zh2.ErrHeaders)
+	refuse(zh2.Header{Value: "missing name"}, zh2.ErrHeaders)
+	fields := []zh2.Header{{Name: ":status", Value: "200"}, {Name: "content-length", Value: "1"}}
+	if _, err := stream.SendHeaders(fields, true); err != zh2.ErrHeaders {
+		t.Fatalf("premature response end: %v", err)
+	}
+	if _, err := stream.SendHeaders(fields, false); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	trailer := zh2.Header{Name: "x-end", Value: "yes"}
+	refuse(trailer, zh2.ErrHeaders)
+	if _, err := stream.SendData([]byte("x"), false); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	refuse(zh2.Header{Name: "content-length", Value: "1"}, zh2.ErrHeaders)
+	if _, err := stream.SendHeaders([]zh2.Header{trailer}, true); err != nil {
+		t.Fatal(err)
+	}
+	refuse(trailer, zh2.ErrStreamClosed)
+	if frames := outputs(t, c); len(frames) != 1 || frames[0].Type != zh2.FrameHeaders || !frames[0].HasFlag(zh2.FlagEndStream) {
+		t.Fatalf("final section: %v", frames)
+	}
+}
+
 func TestCoreBodylessAndRejectedEnd(t *testing.T) {
 	for _, status := range []string{"200", "204", "304"} {
 		t.Run(status, func(t *testing.T) {

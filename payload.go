@@ -34,25 +34,25 @@ type PriorityPayload struct {
 // ParseDataPayload extracts DATA semantics from a parsed frame.
 // It handles the optional padding per RFC 9113 §6.1.
 func ParseDataPayload(frame Frame) (DataPayload, error) {
-	payload := frame.Payload
-	endStream := frame.HasFlag(FlagEndStream)
-
-	if frame.HasFlag(FlagPadded) {
-		if len(payload) < 1 {
-			return DataPayload{}, ErrInvalidPadding
-		}
-		padLen := int(payload[0])
-		payload = payload[1:]
-		if padLen > len(payload) {
-			return DataPayload{}, ErrInvalidPadding
-		}
-		payload = payload[:len(payload)-padLen]
+	start, end, err := dataBounds(frame)
+	if err != nil {
+		return DataPayload{}, err
 	}
-
 	return DataPayload{
-		Data:      slices.Clip(payload),
-		EndStream: endStream,
+		Data:      frame.Payload[start:end:end],
+		EndStream: frame.HasFlag(FlagEndStream),
 	}, nil
+}
+
+func dataBounds(frame Frame) (int, int, error) {
+	n := len(frame.Payload)
+	if !frame.HasFlag(FlagPadded) {
+		return 0, n, nil
+	}
+	if n == 0 || int(frame.Payload[0]) >= n {
+		return 0, 0, ErrInvalidPadding
+	}
+	return 1, n - int(frame.Payload[0]), nil
 }
 
 // ParseHeadersPayload extracts HEADERS semantics from a parsed frame.

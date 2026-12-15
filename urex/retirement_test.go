@@ -81,6 +81,67 @@ func TestNativeRetirementDuringData(t *testing.T) {
 	}
 }
 
+func TestNativeAbortDuringCompletion(t *testing.T) {
+	var core *zh2.Conn
+	var tickets [4]zh2.Ticket
+	var completed, closed int
+	cause := errors.New("response stopped")
+	rt, _ := native(t, zh2.Options{
+		Commands: len(tickets),
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+			core = s.Connection()
+			var err error
+			tickets[0], err = s.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i < len(tickets); i++ {
+				tickets[i], err = s.SendData([]byte("part"), i == len(tickets)-1)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+		OnComplete: func(ticket zh2.Ticket) {
+			r, ok := ticket.Observe()
+			if completed == len(tickets) || ticket != tickets[completed] || !ok || !r.Done || !r.Released {
+				t.Fatalf("completion %d: %+v, live=%t", completed, r, ok)
+			}
+			if completed == 0 {
+				if r.Err != nil || r.WireWritten == 0 {
+					t.Fatalf("HEADERS receipt: %+v", r)
+				}
+			} else if r.Err != cause || r.WireWritten != 0 {
+				t.Fatalf("unsent DATA: %+v", r)
+			}
+			completed++
+			if err := ticket.Return(); err != nil {
+				t.Fatal(err)
+			}
+			core.Abort(cause)
+			if completed != len(tickets) || closed != 0 {
+				t.Fatalf("Abort returned with %d completions and %d closes", completed, closed)
+			}
+		},
+		OnClose: func(c *zh2.Conn, err error) {
+			if c != core || err != cause || completed != len(tickets) {
+				t.Fatalf("close after %d completions: %v", completed, err)
+			}
+			closed++
+		},
+	})
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return closed != 0 })
+	if closed != 1 || !core.Retired() {
+		t.Fatalf("closes=%d retired=%t", closed, core.Retired())
+	}
+}
+
 func TestNativeDrainedEndNotifications(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -177,6 +238,9 @@ func TestNativeResumeCloseCause(t *testing.T) {
 				}
 				switch tc.name {
 				case "mapped", "closed-during-success":
+					if cause := core.Err(); cause != zh2.ErrClosed {
+						t.Fatalf("before policy returned its cause: %v", cause)
+					}
 					core.NotifyClosed()
 					if closes != 0 || core.Retired() {
 						t.Fatal("close published before the check returned")

@@ -13,6 +13,158 @@ import (
 	"code.hybscloud.com/zh2"
 )
 
+// One response stays open while the peer limit parks the next n requests.
+func parkedResponseClient(t testing.TB, n int, wake func(), onData func(zh2.StreamRef, zh2.DataChunk, bool)) *zh2.Conn {
+	t.Helper()
+	c := core(t, zh2.ClientRole, zh2.Options{
+		Streams: n + 1, Commands: n + 1, Loans: 1, CommandBytes: 256,
+		HeaderFields: 8, HeaderBytes: 256, HeaderBlockBytes: 256,
+		Wake: wake, OnComplete: returning(t), OnData: onData,
+	})
+	peerLimit(t, c, uint32(n+1))
+	outputs(t, c)
+	if _, _, err := c.Request(requestFields, true); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders, 1, []byte{0x88})); err != nil {
+		t.Fatal(err)
+	}
+	for range n {
+		if _, _, err := c.Request(requestFields, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	peerLimit(t, c, 1)
+	if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameSettings || !fs[0].HasFlag(zh2.FlagACK) {
+		t.Fatalf("expected only the SETTINGS acknowledgment, got %v", fs)
+	}
+	return c
+}
+
+func TestEmptyDataWithParkedRequest(t *testing.T) {
+	for _, name := range []string{"wake", "poll"} {
+		t.Run(name, func(t *testing.T) {
+			var wake func()
+			var wakes, delivered int
+			if name == "wake" {
+				wake = func() { wakes++ }
+			}
+			c := parkedResponseClient(t, 1, wake, func(s zh2.StreamRef, d zh2.DataChunk, end bool) {
+				delivered++
+				if s.ID() != 1 || len(d.Bytes()) != 0 || end != (delivered == 3) {
+					t.Fatalf("delivery %d on %d: payload=%q end=%t", delivered, s.ID(), d.Bytes(), end)
+				}
+			})
+			receive := func(flags uint8, payload []byte) {
+				t.Helper()
+				wakes = 0
+				frame := wire(zh2.FrameData, flags, 1, payload)
+				if n, err := c.Input(frame, 1); n != len(frame) || err != nil {
+					t.Fatalf("consumed %d of %d bytes, err=%v", n, len(frame), err)
+				}
+				if wake != nil && wakes != 1 {
+					t.Fatalf("owner wakes = %d, want 1", wakes)
+				}
+			}
+			blocked := func() {
+				t.Helper()
+				if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+					t.Fatalf("expected blocked output, got %v", err)
+				}
+			}
+			receive(0, nil)
+			blocked()
+			// Even with zero padding, the pad length costs one byte.
+			receive(zh2.FlagPadded, []byte{0})
+			admitScheduledFrame(t, c, zh2.FrameWindowUpdate, 0, 1)
+			admitScheduledFrame(t, c, zh2.FrameWindowUpdate, 1, 1)
+			blocked()
+			receive(zh2.FlagEndStream, nil)
+			admitScheduledFrame(t, c, zh2.FrameHeaders, 3, 0)
+			blocked()
+			if delivered != 3 {
+				t.Fatalf("got %d DATA callbacks, want 3", delivered)
+			}
+		})
+	}
+}
+
+func TestEmptyDataCallbackReset(t *testing.T) {
+	c := parkedResponseClient(t, 1, nil, func(s zh2.StreamRef, _ zh2.DataChunk, _ bool) {
+		if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := input(t, c, wire(zh2.FrameData, 0, 1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameRSTStream, 1, 0)
+	admitScheduledFrame(t, c, zh2.FrameHeaders, 3, 0)
+}
+
+func parkedLoanClient(t testing.TB, n int, wake func(), loan *zh2.DataLoan) *zh2.Conn {
+	t.Helper()
+	return parkedResponseClient(t, n, wake, func(_ zh2.StreamRef, d zh2.DataChunk, _ bool) {
+		var err error
+		*loan, err = d.Retain()
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestEmptyLoanWithParkedRequest(t *testing.T) {
+	var loan zh2.DataLoan
+	wakes := 0
+	c := parkedLoanClient(t, 1, func() { wakes++ }, &loan)
+	receive := func(flags uint8, payload []byte) {
+		t.Helper()
+		if err := input(t, c, wire(zh2.FrameData, flags, 1, payload)); err != nil {
+			t.Fatal(err)
+		}
+		if len(loan.Bytes()) != 0 {
+			t.Fatal("expected an empty application payload")
+		}
+	}
+	release := func() {
+		t.Helper()
+		wakes = 0
+		if err := loan.Return(); err != nil || wakes != 1 {
+			t.Fatalf("return err=%v wakes=%d", err, wakes)
+		}
+	}
+	blocked := func() {
+		t.Helper()
+		if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+			t.Fatalf("expected blocked output, got %v", err)
+		}
+	}
+	receive(0, nil)
+	release()
+	blocked()
+
+	// The pad length and one padding byte count against both windows.
+	receive(zh2.FlagPadded, []byte{1, 0})
+	blocked()
+	release()
+	admitScheduledFrame(t, c, zh2.FrameWindowUpdate, 0, 2)
+	admitScheduledFrame(t, c, zh2.FrameWindowUpdate, 1, 2)
+	blocked()
+
+	// END_STREAM frees the opening while the empty loan is still held.
+	receive(zh2.FlagEndStream, nil)
+	admitScheduledFrame(t, c, zh2.FrameHeaders, 3, 0)
+	c.Abort(nil)
+	if c.Retired() {
+		t.Fatal("retired with a live loan")
+	}
+	release()
+	if !c.Retired() {
+		t.Fatal("last return did not retire the core")
+	}
+}
+
 func TestDataLoanPoolReturnOrderAndReuse(t *testing.T) {
 	var loan, release zh2.DataLoan
 	var retainErr error

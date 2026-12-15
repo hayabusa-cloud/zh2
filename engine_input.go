@@ -6,17 +6,33 @@ package zh2
 
 import (
 	"encoding/binary"
+	"math/bits"
+	"slices"
 
 	"code.hybscloud.com/iox"
 )
 
 // Input consumes at most quantum complete frames, preserving partial frames in
-// provisioned storage. n is the exact consumed prefix of p. On ErrMore the
-// binding must preserve p[n:] and resume service; ErrWouldBlock needs more input.
+// provisioned storage. Keep p stable until Input returns. The caller may
+// then reuse the consumed prefix p[:n], even on error. If a callback can
+// abort the connection, check [Conn.Closed] before interpreting the error.
+// An abort can return its cause through Input. While the connection remains
+// open, preserve p[n:] on [iox.ErrMore] and wait for input on [iox.ErrWouldBlock].
 // Positive progress and control are independent. quantum must be positive.
 // A peer GOAWAY with a nonzero code reports [GoAwayError] unless a refusal
 // callback closes the connection first.
 func (c *Conn) Input(p []byte, quantum int) (n int, err error) {
+	n, err = c.consumeInput(p, quantum)
+	if c.earlierInput > 0 {
+		c.earlierInput -= min(n, c.earlierInput)
+		if c.earlierInput == 0 && c.err == nil && !c.Closed() {
+			c.wake()
+		}
+	}
+	return n, err
+}
+
+func (c *Conn) consumeInput(p []byte, quantum int) (n int, err error) {
 	if !c.started || c.Closed() {
 		return 0, ErrClosed
 	}
@@ -26,8 +42,8 @@ func (c *Conn) Input(p []byte, quantum int) (n int, err error) {
 	if quantum <= 0 {
 		return 0, ErrOptions
 	}
-	if c.role == ServerRole && c.prefaceN < len(ClientPreface) {
-		for len(p) > 0 && c.prefaceN < len(ClientPreface) {
+	if c.role == ServerRole && int(c.prefaceN) < len(ClientPreface) {
+		for len(p) > 0 && int(c.prefaceN) < len(ClientPreface) {
 			if p[0] != ClientPreface[c.prefaceN] {
 				c.Abort(ErrProtocolError)
 				return n, ErrProtocolError
@@ -36,7 +52,7 @@ func (c *Conn) Input(p []byte, quantum int) (n int, err error) {
 			n++
 			p = p[1:]
 		}
-		if c.prefaceN < len(ClientPreface) {
+		if int(c.prefaceN) < len(ClientPreface) {
 			return n, iox.ErrWouldBlock
 		}
 		if c.phase != ConnDraining {
@@ -44,28 +60,50 @@ func (c *Conn) Input(p []byte, quantum int) (n int, err error) {
 		}
 	}
 	for frames := 0; frames < quantum; frames++ {
-		if c.inputN < 9 {
-			k := copy(c.input[c.inputN:9], p)
+		if c.inputN == 0 {
+			// Use the opening bound at the first byte, even for a split header.
+			c.frameOpened = c.lastLocalOpened
+			if n < c.earlierInput {
+				c.frameOpened = c.priorOpened
+			}
+		}
+		// A whole frame borrows p through receiveFrame. A split frame
+		// stays in c.input with inputN set until dispatch finishes.
+		buf := p
+		if c.inputN != 0 || len(p) < frameHeaderSize {
+			if c.inputN < frameHeaderSize {
+				k := copy(c.input[c.inputN:frameHeaderSize], p)
+				c.inputN += k
+				n += k
+				p = p[k:]
+				if c.inputN < frameHeaderSize {
+					return n, iox.ErrWouldBlock
+				}
+			}
+			buf = c.input
+		}
+		length := framePayloadLen(buf)
+		if length > DefaultMaxFrameSize && (length > c.opts.MaxFrameSize || !c.afterLocalSettings()) {
+			if c.inputN == 0 {
+				n += frameHeaderSize
+			}
+			return n, c.fail(ErrFrameTooLarge, ErrCodeFrameSizeError)
+		}
+		total := length + frameHeaderSize
+		if c.inputN == 0 && len(p) >= total {
+			n += total
+			p = p[total:]
+		} else {
+			k := copy(c.input[c.inputN:total], p)
 			c.inputN += k
 			n += k
 			p = p[k:]
-			if c.inputN < 9 {
+			if c.inputN < total {
 				return n, iox.ErrWouldBlock
 			}
+			buf = c.input
 		}
-		length, _ := framePayloadLen(c.input[:9])
-		if length > c.opts.MaxFrameSize {
-			return n, c.fail(ErrFrameTooLarge, ErrCodeFrameSizeError)
-		}
-		total := length + 9
-		k := copy(c.input[c.inputN:total], p)
-		c.inputN += k
-		n += k
-		p = p[k:]
-		if c.inputN < total {
-			return n, iox.ErrWouldBlock
-		}
-		frame, _, _ := ParseFrame(c.input[:total])
+		frame := decodeFrame(buf[:total])
 		if !c.ready && (frame.Type != FrameSettings || frame.HasFlag(FlagACK)) {
 			return n, c.fail(ErrProtocolError, ErrCodeProtocolError)
 		}
@@ -73,6 +111,12 @@ func (c *Conn) Input(p []byte, quantum int) (n int, err error) {
 			return n, err
 		}
 		c.inputN = 0
+		if c.beforeSettings > 0 {
+			c.beforeSettings -= min(c.beforeSettings, uint(total))
+		}
+		if c.grantCount > 0 {
+			c.advanceGrants(uint(total))
+		}
 		if !c.ready {
 			c.ready = true
 			if c.phase != ConnDraining {
@@ -121,21 +165,23 @@ func (c *Conn) fail(err error, code uint32) error {
 		cmd := &c.commands[out.command]
 		if cmd.kind == FrameData || cmd.pos == 0 {
 			out.withdrawn = true
-			c.barrier = -1
+			c.barrier = 0
 		}
 	}
 	for i := range c.streams {
 		if c.streams[i].used {
 			c.streams[i].stream.Reset()
-			c.streams[i].resetPending = false
+			c.endReceive(i)
+			c.clearReset(i)
 		}
 	}
-	for i := range c.commands {
+	for slot, limit := c.commandRange(); slot < limit && c.newest != 0; slot++ {
+		i := int(slot)
 		x := &c.commands[i]
 		if !x.used || x.done {
 			continue
 		}
-		if c.barrier == i || c.out.live && c.out.command == i {
+		if c.barrier == uint16(i+1) || c.out.live && c.out.command == i {
 			x.err = err
 		} else {
 			c.complete(i, err)
@@ -176,18 +222,27 @@ func (c *Conn) receiveFrame(f Frame) error {
 		if err != nil {
 			return c.fail(err, ErrCodeFrameSizeError)
 		}
-		i := c.find(f.StreamID)
-		if i < 0 && c.idle(f.StreamID) || i >= 0 && c.role == ClientRole && !c.streams[i].localOpened {
+		if c.idleAtFrameStart(f.StreamID) {
 			return c.fail(ErrProtocolError, ErrCodeProtocolError)
 		}
-		c.withdrawQueuedReset(f.StreamID)
-		if i >= 0 {
+		var withdrawn bool
+		if i := c.find(f.StreamID); i >= 0 {
+			s := &c.streams[i]
+			withdrawn = c.resets.Has(i)
 			c.withdrawStreamOutput(i)
-			if c.streams[i].stream.State == StreamClosed && c.streams[i].commandTail == 0 {
-				c.reap(i)
+			if !s.reset && (s.stream.State != StreamClosed || s.commandTail != 0) {
+				c.resetStream(i, code, false) // also wakes the owner
 				return nil
 			}
-			c.resetStream(i, code, false)
+			c.reap(i)
+		} else if c.role == ServerRole {
+			// A refused opening spends its ID without acquiring a slot.
+			withdrawn = c.withdrawRefusal(f.StreamID)
+		}
+		if withdrawn {
+			// A crossing reset can free an opening or finish a drain
+			// without another OnReset or write receipt.
+			c.wake()
 		}
 	case FrameGoAway:
 		if f.StreamID != 0 {
@@ -197,15 +252,16 @@ func (c *Conn) receiveFrame(f Frame) error {
 		if err != nil {
 			return c.fail(err, ErrCodeFrameSizeError)
 		}
-		if last > c.lastGoAway {
+		previous := c.lastGoAway
+		if last > previous {
 			return c.fail(ErrProtocolError, ErrCodeProtocolError)
 		}
 		c.lastGoAway = last
 		if c.phase != ConnDraining {
 			c.phase, c.goaway = ConnDraining, !c.outputEnded
 		}
-		if c.role == ClientRole {
-			if err := c.refuseRequests(last); err != nil {
+		if c.role == ClientRole && c.streamRoot != 0 {
+			if err := c.refuseRequests(previous, last); err != nil {
 				return err
 			}
 		}
@@ -217,9 +273,21 @@ func (c *Conn) receiveFrame(f Frame) error {
 		if f.StreamID == 0 {
 			return c.fail(ErrProtocolError, ErrCodeProtocolError)
 		}
-		_, err := ParsePriorityPayload(f)
-		if err != nil {
-			return c.streamError(f.StreamID, ErrCodeFrameSizeError)
+		if _, err := ParsePriorityPayload(f); err != nil {
+			if c.outputEnded {
+				return c.missingOutput()
+			}
+			// PRIORITY cannot open or reopen a stream. Escalate the
+			// size error where a reset is forbidden (RFC 9113 §5.4.1).
+			i := c.find(f.StreamID)
+			if i < 0 || c.idleAtFrameStart(f.StreamID) {
+				return c.fail(err, ErrCodeFrameSizeError)
+			}
+			s := &c.streams[i]
+			if !s.reset && s.closedForInput() {
+				return c.fail(err, ErrCodeFrameSizeError)
+			}
+			return c.streamError(i, ErrCodeFrameSizeError)
 		}
 	case FramePushPromise:
 		return c.fail(ErrProtocolError, ErrCodeProtocolError)
@@ -228,8 +296,62 @@ func (c *Conn) receiveFrame(f Frame) error {
 }
 
 // After peer GOAWAY, only previously opened requests within its cutoff survive.
-func (c *Conn) refuseRequests(last uint32) error {
-	for i := range c.streams {
+func (c *Conn) refuseRequests(previous, last uint32) error {
+	n := len(c.streams)
+	if c.queuedRequests == 0 {
+		// Count odd IDs under each cutoff. A pending local reset can still
+		// need withdrawal even after its request released capacity.
+		lo := (last + 1) / 2
+		hi := (min(previous, c.lastLocalOpened) + 1) / 2
+		if hi <= lo {
+			return nil
+		}
+		if hi == lo+1 {
+			i := c.find(2*lo + 1)
+			if i < 0 {
+				return nil
+			}
+			return c.refuseSlots(i, i+1, last)
+		}
+
+		// Cover the initialized prefix with at most 1024 groups. Each
+		// possible ID costs at most 16 lookup visits and one group scan.
+		shift := max(0, bits.Len(uint(n-1))-refusalGroupBits)
+		width := 1 << shift
+		if uint64(hi-lo)*uint64(16+width) <= uint64(n) {
+			return c.refuseGroups(lo, hi, shift, last)
+		}
+	}
+	return c.refuseSlots(0, n, last)
+}
+
+const refusalGroupBits = 10
+
+// Slot reuse can put a newer request before an older one. Select groups
+// before the first callback, then recheck each slot in physical order.
+// During peer drain callbacks can reset siblings but cannot open requests.
+func (c *Conn) refuseGroups(lo, hi uint32, shift int, last uint32) error {
+	var groups [1 << refusalGroupBits / 64]uint64
+	for rank := lo; rank < hi; rank++ {
+		if i := c.find(2*rank + 1); i >= 0 {
+			g := i >> shift
+			groups[g/64] |= 1 << (g % 64)
+		}
+	}
+	for j, word := range &groups {
+		for ; word != 0; word &= word - 1 {
+			g := 64*j + bits.TrailingZeros64(word)
+			start, end := g<<shift, min((g+1)<<shift, len(c.streams))
+			if err := c.refuseSlots(start, end, last); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Conn) refuseSlots(start, end int, last uint32) error {
+	for i := start; i < end; i++ {
 		s := &c.streams[i]
 		if !s.used || s.localOpened && s.stream.ID <= last {
 			continue
@@ -247,7 +369,7 @@ func (c *Conn) refuseRequests(last uint32) error {
 // Keep a started field block contiguous. All other private output for this
 // stream can be withdrawn without reclaiming the transport's borrow.
 func (c *Conn) withdrawStreamOutput(i int) {
-	c.streams[i].resetPending = false
+	c.clearReset(i)
 	x := &c.out
 	if !x.live || x.stream != i || x.accepted || x.withdrawn {
 		return
@@ -264,16 +386,37 @@ func (c *Conn) withdrawStreamOutput(i int) {
 	x.withdrawn = true
 }
 
-// Errors on absent streams enqueue resets by ID. Withdraw any such reset,
-// including a borrowed one, and preserve the order of other controls.
-func (c *Conn) withdrawQueuedReset(id uint32) {
-	if c.out.live && c.out.kind == outControl && !c.out.accepted && binary.BigEndian.Uint32(c.output[5:9]) == id {
-		c.out.withdrawn = true
+// A peer end can settle a local cancellation without releasing a borrowed
+// frame. The caller wakes the owner after accounting for the incoming frame.
+func (c *Conn) withdrawReset(i int) bool {
+	if !c.streams[i].withdrawOnEnd {
+		return false
+	}
+	c.withdrawStreamOutput(i)
+	c.reap(i)
+	return true
+}
+
+// Only a refused opening queues a control with a nonzero stream ID.
+func (c *Conn) refuseOpening(id uint32) error {
+	var payload [4]byte
+	binary.BigEndian.PutUint32(payload[:], ErrCodeRefusedStream)
+	return c.queueControl(FrameRSTStream, 0, id, payload[:])
+}
+
+// A prepared refusal has already left the queue. Check it independently
+// and preserve the order of other controls.
+func (c *Conn) withdrawRefusal(id uint32) (changed bool) {
+	x := &c.out
+	if x.live && x.kind == outControl && !x.accepted && !x.withdrawn && binary.BigEndian.Uint32(c.output[5:9]) == id {
+		x.withdrawn = true
+		changed = true
 	}
 	kept := 0
 	for n := range c.controlN {
 		src := (c.controlHead + n) % len(c.controls)
 		if binary.BigEndian.Uint32(c.controls[src].data[5:9]) == id {
+			changed = true
 			continue
 		}
 		if kept != n {
@@ -282,6 +425,7 @@ func (c *Conn) withdrawQueuedReset(id uint32) {
 		kept++
 	}
 	c.controlN = kept
+	return changed
 }
 
 // Encoding the private HEADERS advanced the dynamic table. Synchronize
@@ -290,32 +434,34 @@ func (c *Conn) withdrawFieldBlock() {
 	limit := c.encoder.dynTable.maxSize
 	c.encoder.SetMaxTableSize(0)
 	c.encoder.SetMaxTableSize(limit)
-	c.barrier = -1
+	c.barrier = 0
 	c.out.withdrawn = true
 }
 
-func (c *Conn) idle(id uint32) bool {
+func (c *Conn) idleAtFrameStart(id uint32) bool {
 	if id&1 == 0 {
 		return true
 	}
 	if c.role == ClientRole {
-		return id > c.lastLocalOpened
+		return id > c.frameOpened
 	}
 	return id > c.lastPeer
 }
 
-func (c *Conn) streamError(id, code uint32) error {
+func (c *Conn) streamError(i int, code uint32) error {
 	if c.outputEnded {
 		return c.missingOutput()
 	}
-	i := c.find(id)
-	if i >= 0 {
-		c.resetStream(i, code, true)
-		return nil
-	}
-	var payload [4]byte
-	binary.BigEndian.PutUint32(payload[:], code)
-	return c.queueControl(FrameRSTStream, 0, id, payload[:])
+	// Even an earlier local reset must now report a stream error.
+	c.streams[i].withdrawOnEnd = false
+	c.resetStream(i, code, true)
+	return nil
+}
+
+// afterLocalSettings reports whether the current frame started after
+// the transport accepted our SETTINGS. A write receipt can arrive later.
+func (c *Conn) afterLocalSettings() bool {
+	return c.settings != settingsQueued && c.beforeSettings == 0
 }
 
 func (c *Conn) receiveSettings(f Frame) error {
@@ -326,7 +472,7 @@ func (c *Conn) receiveSettings(f Frame) error {
 		if len(f.Payload) != 0 {
 			return c.fail(ErrSettingsACKNotEmpty, ErrCodeFrameSizeError)
 		}
-		if !c.settingsOutstanding {
+		if c.settings != settingsAdmitted || c.beforeSettings != 0 {
 			return c.fail(ErrProtocolError, ErrCodeProtocolError)
 		}
 		delta := int32(c.opts.InitialWindow) - c.initialRecvWindow()
@@ -335,55 +481,113 @@ func (c *Conn) receiveSettings(f Frame) error {
 				c.streams[i].stream.RecvWindow.size += delta
 			}
 		}
-		c.settingsOutstanding = false
+		c.settings = settingsAcknowledged
 		return nil
 	}
 	if len(f.Payload)%6 != 0 {
 		return c.fail(ErrInvalidSettingsLen, ErrCodeFrameSizeError)
 	}
 	previousLimit := c.peer.MaxConcurrentStreams
-	for off := 0; off < len(f.Payload); off += 6 {
-		s := Setting{binary.BigEndian.Uint16(f.Payload[off:]), binary.BigEndian.Uint32(f.Payload[off+2:])}
-		if c.role == ClientRole && s.ID == SettingsEnablePush && s.Value != 0 {
-			return c.fail(ErrProtocolError, ErrCodeProtocolError)
+	if err := c.applySettings(f.Payload); err != nil {
+		code := ErrCodeProtocolError
+		if err == ErrFlowControlError || err == ErrFlowControlOverflow {
+			code = ErrCodeFlowControlError
 		}
-		old := c.peer.InitialWindowSize
-		if err := c.peer.ApplySettings([]Setting{s}); err != nil {
-			code := ErrCodeProtocolError
-			if err == ErrFlowControlError {
-				code = ErrCodeFlowControlError
-			}
-			return c.fail(err, code)
-		}
-		if s.ID == SettingsInitialWindowSize {
-			delta := int64(s.Value) - int64(old)
-			for i := range c.streams {
-				s := &c.streams[i]
-				if !s.used || s.localEnded || s.reset {
-					continue
-				}
-				w := &s.stream.SendWindow
-				next := int64(w.size) + delta
-				if next > 0x7fffffff || next < -0x80000000 {
-					return c.fail(ErrFlowControlOverflow, ErrCodeFlowControlError)
-				}
-				w.size = int32(next)
-			}
-		}
-		if s.ID == SettingsHeaderTableSize {
-			c.encoder.SetMaxTableSize(min(s.Value, uint32(4096)))
-		}
+		return c.fail(err, code)
 	}
 	// Only the current privately prepared first HEADERS can lose its
 	// admission. Queued commands see the new limit at selection.
-	if c.role == ClientRole && c.barrier >= 0 && c.peer.MaxConcurrentStreams < previousLimit {
-		s := &c.streams[c.commands[c.barrier].stream]
-		if !s.localOpened && c.atPeerStreamLimit(true) {
+	if c.role == ClientRole && c.barrier != 0 && c.peer.MaxConcurrentStreams < previousLimit {
+		s := &c.streams[c.commands[c.barrier-1].stream]
+		if !s.localOpened && c.clientOpenings() >= c.peer.MaxConcurrentStreams {
 			c.withdrawFieldBlock()
-			s.resetPending = false // A parked opening was never visible to the peer.
 		}
 	}
 	return c.queueControl(FrameSettings, FlagACK, 0, nil)
+}
+
+// No other frame runs between SETTINGS parameters. Check each scalar in
+// order, then apply the effects of the valid prefix to the shared state.
+func (c *Conn) applySettings(payload []byte) error {
+	next := c.peer
+	peak := next.InitialWindowSize
+	smallest := uint32(tableBytes + 1) // no header table update yet
+	var err error
+	for len(payload) != 0 {
+		s := Setting{binary.BigEndian.Uint16(payload), binary.BigEndian.Uint32(payload[2:])}
+		payload = payload[6:]
+		if c.role == ClientRole && s.ID == SettingsEnablePush && s.Value != 0 {
+			err = ErrProtocolError
+			break
+		}
+		if err = next.applySetting(s); err != nil {
+			break
+		}
+		switch s.ID {
+		case SettingsInitialWindowSize:
+			peak = max(peak, s.Value)
+		case SettingsHeaderTableSize:
+			smallest = min(smallest, s.Value, tableBytes)
+		}
+	}
+
+	// An earlier overflow takes precedence over a later invalid setting.
+	if !c.adjustSendWindows(peak, next.InitialWindowSize) {
+		return ErrFlowControlOverflow
+	}
+	if err != nil {
+		return err
+	}
+	if smallest <= tableBytes {
+		// No insertions intervene. The smallest capacity determines eviction.
+		final := min(next.HeaderTableSize, tableBytes)
+		if smallest < final {
+			c.encoder.SetMaxTableSize(smallest)
+		}
+		c.encoder.SetMaxTableSize(final)
+	}
+	c.peer = next
+	return nil
+}
+
+// At each prefix the window equals its old value plus the change in
+// initial size. Check the largest increase, then apply only the net change.
+// DATA leaves nonnegative credit or preserves existing debt. A window
+// therefore stays at least the current initial size minus 2^31-1.
+func (c *Conn) adjustSendWindows(peak, final uint32) bool {
+	initial := c.peer.InitialWindowSize
+	if peak == initial && final == initial || c.streamRoot == 0 {
+		return true
+	}
+	limit := int32(0x7fffffff - (peak - initial))
+	delta := int32(final) - int32(initial)
+	// Retired streams leave holes in the initialized prefix. Visit the
+	// remaining slots in order, including any still finishing a send.
+	for base := 0; base < len(c.streams); base += 64 {
+		for live := c.streamHoles.UnsetWord(base, len(c.streams)); live != 0; live &= live - 1 {
+			i := base + bits.TrailingZeros64(live)
+			s := &c.streams[i]
+			if s.localEnded || s.reset {
+				continue
+			}
+			if s.stream.SendWindow.size > limit {
+				return false
+			}
+			s.stream.SendWindow.size += delta
+			if s.dataReopened(delta) {
+				c.markHead(i)
+			}
+		}
+	}
+	return true
+}
+
+// Recheck a parked head when stream credit turns positive, even if
+// the connection still has no credit.
+func (s *streamSlot) dataReopened(delta int32) bool {
+	// The old window was nonpositive exactly when the new one is at most delta.
+	n := s.stream.SendWindow.size
+	return n > 0 && n <= delta && s.commandHead != 0
 }
 
 func (c *Conn) receiveWindow(f Frame) error {
@@ -391,6 +595,7 @@ func (c *Conn) receiveWindow(f Frame) error {
 	if err == ErrInvalidWindowUpdateLen {
 		return c.fail(err, ErrCodeFrameSizeError)
 	}
+	var reopened bool
 	if f.StreamID == 0 {
 		if err != nil {
 			return c.fail(err, ErrCodeProtocolError)
@@ -398,32 +603,37 @@ func (c *Conn) receiveWindow(f Frame) error {
 		if int64(c.sendWindow)+int64(n) > 0x7fffffff {
 			return c.fail(ErrFlowControlOverflow, ErrCodeFlowControlError)
 		}
+		reopened = c.sendWindow == 0
 		c.sendWindow += int32(n)
 	} else {
-		i := c.find(f.StreamID)
-		if i < 0 {
-			if c.idle(f.StreamID) {
-				return c.fail(ErrProtocolError, ErrCodeProtocolError)
-			}
-			return nil
+		if c.idleAtFrameStart(f.StreamID) {
+			return c.fail(ErrProtocolError, ErrCodeProtocolError)
 		}
-		if c.streams[i].stream.State == StreamClosed && c.streams[i].commandTail == 0 {
+		i := c.find(f.StreamID)
+		if i < 0 || c.streams[i].closedForInput() {
 			return nil
 		}
 		if err != nil {
-			return c.streamError(f.StreamID, ErrCodeProtocolError)
+			return c.streamError(i, ErrCodeProtocolError)
 		}
-		if c.role == ClientRole && !c.streams[i].localOpened {
-			return c.fail(ErrProtocolError, ErrCodeProtocolError)
-		}
-		if c.streams[i].localEnded || c.streams[i].reset {
+		s := &c.streams[i]
+		if s.localEnded {
 			return nil
 		}
-		if e := c.streams[i].stream.SendWindow.Update(int32(n)); e != nil {
-			return c.streamError(f.StreamID, ErrCodeFlowControlError)
+		if e := s.stream.SendWindow.Update(int32(n)); e != nil {
+			return c.streamError(i, ErrCodeFlowControlError)
+		}
+		if s.dataReopened(int32(n)) {
+			c.markHead(i)
+			reopened = c.sendWindow > 0
 		}
 	}
-	c.wake()
+	// More credit can change the next frame's size. Only newly usable
+	// credit can change an empty selection.
+	if reopened {
+		c.out.idle = false
+	}
+	c.notifyOwner()
 	return nil
 }
 
@@ -441,8 +651,15 @@ func (c *Conn) receiveHeaders(f Frame) error {
 			}
 			return c.fail(err, code)
 		}
+		// Decide on HEADERS. A later CONTINUATION only completes this field block.
+		if c.role == ClientRole && c.idleAtFrameStart(f.StreamID) {
+			return c.fail(ErrProtocolError, ErrCodeProtocolError)
+		}
 		fragment = p.Fragment
-		c.blockStream, c.blockEnd, c.recvBlock = f.StreamID, f.HasFlag(FlagEndStream), c.recvBlock[:0]
+		if c.opts.EnableConnect {
+			c.blockConnect = c.afterLocalSettings()
+		}
+		c.blockStream, c.blockEnd = f.StreamID, p.EndStream
 	} else {
 		if !c.blockOpen {
 			return c.fail(ErrFieldBlockNotOpen, ErrCodeProtocolError)
@@ -452,13 +669,23 @@ func (c *Conn) receiveHeaders(f Frame) error {
 	if len(fragment) > cap(c.recvBlock)-len(c.recvBlock) {
 		return c.fail(ErrCapacity, ErrCodeEnhanceYourCalm)
 	}
-	c.recvBlock = append(c.recvBlock, fragment...)
 	c.blockOpen = !f.HasFlag(FlagEndHeaders)
 	if c.blockOpen {
+		c.recvBlock = append(c.recvBlock, fragment...)
 		return nil
 	}
-	var err error
-	c.headers, c.headerStorage, err = c.decoder.decode(c.recvBlock, c.headers, c.headerStorage)
+	// The decoder consumes the frame before input storage is reused.
+	// Assemble a contiguous block only if an earlier frame left bytes.
+	block := fragment
+	if len(c.recvBlock) != 0 {
+		block = append(c.recvBlock, fragment...)
+		c.recvBlock = c.recvBlock[:0]
+	}
+	fields, storage, err := c.decoder.decode(block, c.headerScratch, c.headerStorage)
+	// A partial decode can also have written new field references.
+	if len(fields) > len(c.headerScratch) {
+		c.headerScratch = fields
+	}
 	if err != nil {
 		code := ErrCodeCompressionError
 		if err == ErrCapacity {
@@ -466,88 +693,90 @@ func (c *Conn) receiveHeaders(f Frame) error {
 		}
 		return c.fail(err, code)
 	}
-	headerListBytes := len(c.headerStorage) + 32*len(c.headers)
-	if headerListBytes > c.opts.HeaderBytes {
+	// Copies grow the length and static references reduce capacity.
+	// The remaining space must cover the per-field charge.
+	if staticEntrySize*len(fields) > cap(storage)-len(storage) {
 		return c.fail(ErrCapacity, ErrCodeEnhanceYourCalm)
 	}
-	i := c.find(f.StreamID)
-	if i < 0 {
-		if c.role == ClientRole {
-			if c.idle(f.StreamID) {
-				return c.fail(ErrProtocolError, ErrCodeProtocolError)
-			}
-			return nil
-		}
-		if f.StreamID&1 == 0 {
-			return c.fail(ErrProtocolError, ErrCodeProtocolError)
-		}
-		if f.StreamID <= c.lastPeer {
-			return nil
-		}
+	if f.StreamID&1 == 0 {
+		return c.fail(ErrProtocolError, ErrCodeProtocolError)
+	}
+	var i int
+	if c.role == ServerRole && f.StreamID > c.lastPeer {
 		c.lastPeer = f.StreamID
 		if c.phase == ConnDraining {
-			return c.streamError(f.StreamID, ErrCodeRefusedStream)
+			return c.refuseOpening(f.StreamID)
 		}
 		i = c.allocateStream(f.StreamID)
 		if i < 0 {
-			return c.streamError(f.StreamID, ErrCodeRefusedStream)
+			return c.refuseOpening(f.StreamID)
 		}
 		c.lastAdmittedPeer = f.StreamID
+	} else {
+		i = c.find(f.StreamID)
+		if i < 0 {
+			return nil
+		}
 	}
 	s := &c.streams[i]
-	if s.reset || s.stream.State == StreamClosed && s.commandTail == 0 {
+	if s.closedForInput() {
+		if c.blockEnd && c.withdrawReset(i) {
+			c.wake()
+		}
 		return nil
 	}
-	if c.role == ClientRole && !s.localOpened {
-		return c.fail(ErrProtocolError, ErrCodeProtocolError)
-	}
 	if s.stream.Mode == StreamModeTunnel {
-		return c.streamError(f.StreamID, ErrCodeProtocolError)
+		return c.streamError(i, ErrCodeProtocolError)
 	}
 	if s.remoteHeaders {
-		if !c.blockEnd || c.role == ClientRole && s.noResponseTrailers || validateTrailingHeaders(c.headers) != nil {
-			return c.streamError(f.StreamID, ErrCodeProtocolError)
+		if !c.blockEnd || c.role == ClientRole && s.noResponseTrailers || validateTrailingHeaders(fields) != nil {
+			return c.streamError(i, ErrCodeProtocolError)
 		}
 	} else if c.role == ServerRole {
-		method, length, err := validateRequest(c.headers, c.opts.EnableConnect, ServerRole)
+		method, length, err := validateRequest(fields, c.blockConnect, ServerRole)
 		if err != nil {
-			return c.streamError(f.StreamID, ErrCodeProtocolError)
+			return c.streamError(i, ErrCodeProtocolError)
 		}
 		s.connect = method == "CONNECT"
 		s.head = method == "HEAD"
-		s.remoteLength = length
+		s.remoteRemaining = length
 		s.remoteHeaders = true
 	} else {
-		status, length, err := s.validateResponse(c.headers, ClientRole)
+		status, length, err := s.validateResponse(fields, ClientRole)
 		if err != nil || status < 200 && c.blockEnd {
-			return c.streamError(f.StreamID, ErrCodeProtocolError)
+			return c.streamError(i, ErrCodeProtocolError)
 		}
 		if status >= 200 {
 			s.remoteHeaders = true
 			s.noResponseTrailers = responseForbidsTrailers(status)
-			s.remoteLength = length
+			s.remoteRemaining = length
 			if s.connect && status < 300 {
 				s.stream.Mode = StreamModeTunnel
+				s.localRemaining = -1
 			}
 		}
 	}
-	if c.blockEnd && s.remoteLength >= 0 && s.received != s.remoteLength {
-		return c.streamError(f.StreamID, ErrCodeProtocolError)
+	if c.blockEnd && s.remoteRemaining > 0 {
+		return c.streamError(i, ErrCodeProtocolError)
 	}
 	if err := s.stream.RecvHeaders(c.blockEnd); err != nil {
-		return c.streamError(f.StreamID, ErrCodeStreamClosed)
+		return c.streamError(i, ErrCodeStreamClosed)
+	}
+	var released bool
+	if c.blockEnd {
+		released = c.endReceive(i)
 	}
 	stream := c.ref(i)
-	if err := c.check(stream, ReceiveHeadersFrontier, c.headers, nil); err != nil {
+	if err := c.check(stream, ReceiveHeadersFrontier, fields, nil); err != nil {
 		return stream.Reset(ErrCodeCancel)
 	}
 	if c.opts.OnHeaders != nil {
 		c.pinStream(s)
-		c.opts.OnHeaders(stream, c.headers, c.blockEnd)
+		c.opts.OnHeaders(stream, slices.Clip(fields), c.blockEnd)
 		c.unpinStream(s)
 	}
 	c.reap(i)
-	if !s.used && !c.Closed() {
+	if c.receiveNeedsWake(i, c.blockEnd, released || !s.used) {
 		c.wake()
 	}
 	return nil
@@ -557,12 +786,11 @@ func (c *Conn) receiveData(f Frame) error {
 	if f.StreamID == 0 {
 		return c.fail(ErrProtocolError, ErrCodeProtocolError)
 	}
-	p, err := ParseDataPayload(f)
+	start, limit, err := dataBounds(f)
 	if err != nil {
 		return c.fail(err, ErrCodeProtocolError)
 	}
-	i := c.find(f.StreamID)
-	if i < 0 && c.idle(f.StreamID) {
+	if c.idleAtFrameStart(f.StreamID) {
 		return c.fail(ErrProtocolError, ErrCodeProtocolError)
 	}
 	credit := int32(len(f.Payload))
@@ -570,42 +798,54 @@ func (c *Conn) receiveData(f Frame) error {
 		return c.fail(ErrFlowControlExhaust, ErrCodeFlowControlError)
 	}
 	c.recvWindow -= credit
+	i := c.find(f.StreamID)
 	if i < 0 {
 		c.returnCredit(-1, credit)
 		return nil
 	}
 	s := &c.streams[i]
 	if !s.stream.canRecvData() {
+		if f.HasFlag(FlagEndStream) {
+			c.withdrawReset(i)
+		}
 		c.returnCredit(-1, credit)
-		// A reset stream can still have a write awaiting transport release.
-		if s.stream.State == StreamClosed && (s.reset || s.commandTail == 0) {
+		if s.closedForInput() {
 			return nil
 		}
-		return c.streamError(f.StreamID, ErrCodeStreamClosed)
-	}
-	if c.role == ClientRole && !s.localOpened {
-		return c.fail(ErrProtocolError, ErrCodeProtocolError)
+		return c.streamError(i, ErrCodeStreamClosed)
 	}
 	if !s.remoteHeaders {
 		c.returnCredit(-1, credit)
-		return c.streamError(f.StreamID, ErrCodeProtocolError)
+		return c.streamError(i, ErrCodeProtocolError)
 	}
 	if credit > 0 && credit > s.stream.RecvWindow.size {
 		c.returnCredit(-1, credit)
-		return c.streamError(f.StreamID, ErrCodeFlowControlError)
+		return c.streamError(i, ErrCodeFlowControlError)
 	}
 	s.stream.RecvWindow.size -= credit
-	s.received += int64(len(p.Data))
 	end := f.HasFlag(FlagEndStream)
-	if s.remoteLength >= 0 && (s.received > s.remoteLength || end && s.received != s.remoteLength) {
+	left, ok := bodyRemaining(s.remoteRemaining, limit-start, end)
+	if !ok {
 		c.returnCredit(i, credit)
-		return c.streamError(f.StreamID, ErrCodeProtocolError)
+		return c.streamError(i, ErrCodeProtocolError)
 	}
+	s.remoteRemaining = left
+	var released bool
 	if end {
 		_ = s.stream.RecvEndStream()
+		released = c.endReceive(i)
 	}
 	stream := c.ref(i)
-	if err := c.check(stream, ReceiveDataFrontier, nil, p.Data); err != nil {
+	// Callbacks borrow core storage. Only a whole frame taken directly
+	// from Input needs a copy, and only its unpadded data is observable.
+	var data []byte
+	if c.opts.Check != nil || c.opts.OnData != nil {
+		data = c.input[frameHeaderSize+start : frameHeaderSize+limit]
+		if c.inputN == 0 {
+			copy(data, f.Payload[start:limit])
+		}
+	}
+	if err := c.check(stream, ReceiveDataFrontier, nil, data); err != nil {
 		c.returnCredit(-1, credit)
 		return stream.Reset(ErrCodeCancel)
 	}
@@ -615,24 +855,37 @@ func (c *Conn) receiveData(f Frame) error {
 		c.pinStream(s)
 		chunk := DataChunk{
 			conn: c, parent: c.generation, borrow: c.borrow,
-			data: p.Data, credit: credit, stream: uint16(i),
+			data: data, credit: credit, stream: uint16(i),
 		}
 		c.opts.OnData(stream, chunk, end)
 		c.unpinStream(s)
 	}
 	c.borrow++
 	c.reap(i)
-	if !c.borrowRetained {
+	switch {
+	case !c.borrowRetained && credit > 0:
 		c.returnCredit(i, credit)
-	} else if !s.used && !c.Closed() {
-		// A retained final DATA frame holds credit after the stream slot is free.
+	case c.receiveNeedsWake(i, end, released || !s.used):
+		// END_STREAM can free an opening even with no credit to return.
 		c.wake()
+	case !c.borrowRetained && !c.Closed():
+		// Empty DATA still signals input progress. Keep any output
+		// scheduled by the callback and otherwise reuse an empty search.
+		c.notifyOwner()
 	}
 	return nil
 }
 
+// The owner can discard a private stream update as soon as the peer
+// ends that stream. Accepted updates still need their write receipts.
+func (c *Conn) receiveNeedsWake(i int, end, capacityFreed bool) bool {
+	x := &c.out
+	withdrawn := end && x.live && x.kind == outStreamCredit && x.stream == i && !x.accepted
+	return (capacityFreed || withdrawn) && !c.Closed()
+}
+
 func (c *Conn) initialRecvWindow() int32 {
-	if c.settingsOutstanding {
+	if c.settings != settingsAcknowledged {
 		return int32(max(65535, c.opts.InitialWindow))
 	}
 	return int32(c.opts.InitialWindow)

@@ -92,6 +92,8 @@ server := zh2.Options{
 
 Every accepted write has a ticket. `OnComplete` returns it after the local write finishes. A successful `GET /healthz` uses two tickets, one for the headers and one for the body. If a write cannot be queued, this service resets the affected stream.
 
+To check the site before choosing a path, [wrap the request handler](docs/native.md#routing-a-server-request) with `route.Apply`. The wrapper runs once on the initial headers. DATA and trailers still go to the callbacks for that stream.
+
 To run the handler, import `code.hybscloud.com/zh2` and `code.hybscloud.com/urex` by their package names and alias `code.hybscloud.com/zh2/urex` as `h2urex`.
 
 ```go
@@ -120,7 +122,7 @@ You should see `HTTP/2 200` and a body of `ok` followed by a newline. Change `-i
 
 ### Check a server from a urex client
 
-A urex client can run the same check with `HEAD /healthz`. Set `addr` to the server’s address, for example `127.0.0.1:8080`, and import `context` and `strconv`. This client opens one connection. When the server’s first SETTINGS frame arrives, `OnReady` submits the request. The reply comes through `OnHeaders`. A `103 Early Hints` leaves the check pending.
+A urex client can check the same server with `HEAD /healthz`. Set `addr` to the server’s address, for example `127.0.0.1:8080`, and import `context` and `strconv`. This probe opens one connection. `OnReady` sends the request when the server’s first SETTINGS frame arrives. `OnHeaders` skips `103 Early Hints` and saves the final status. The response can end there or later, even on an empty DATA frame.
 
 ```go
 request := []zh2.Header{
@@ -132,13 +134,15 @@ request := []zh2.Header{
 var (
 	status     int
 	requestErr error
-	ended      bool
+	complete   bool
+	stopped    bool
 )
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
 		_, _, requestErr = c.Request(request, true)
 	},
-	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+		complete = end
 		for _, field := range fields {
 			if field.Name != ":status" {
 				continue
@@ -149,8 +153,9 @@ client := zh2.Options{
 			return
 		}
 	},
-	OnReset: func(zh2.StreamRef, uint32) { ended = true },
-	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnData:  func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
+	OnReset: func(zh2.StreamRef, uint32) { stopped = true },
+	OnClose: func(*zh2.Conn, error) { stopped = true },
 	OnComplete: func(t zh2.Ticket) {
 		result, _ := t.Observe()
 		requestErr = result.Err
@@ -174,7 +179,7 @@ handler := binding.Middleware()(&events)
 
 Pass `handler` and the configured options to `urex.NewRuntime`. After `Start` succeeds, check the error from `runtime.Connect("tcp4", addr)` and poll on the same goroutine. Give the probe a deadline, back off when `Poll` returns `iox.ErrWouldBlock`, and surface any terminal polling error.
 
-Read `status` first, even after a reset or close. Expect `200` for `/healthz` and `204` for `/ping`. If `status` is still zero, stop on a transport error (`transportErr`), a terminal request error (`requestErr`), or a reset or close (`ended`).
+Check `complete` first. Once it’s true, read `status` even if the stream has since reset or the connection has closed. Expect `200` for `/healthz` and `204` for `/ping`. Before completion, a transport error (`transportErr`), a terminal request error (`requestErr`), or a reset or close (`stopped`) ends the probe without a complete response.
 
 To retry a request refused with `iox.ErrWouldBlock` on a healthy connection, save `binding.Endpoint(c)` in `OnReady` and call `binding.Request` on that endpoint once capacity returns. If several requests share a connection, keep a result for each `StreamRef`. [Two requests sharing a connection](docs/native.md#waiting-for-a-response)
 
@@ -188,7 +193,7 @@ The binding drives the core on one serialized owner. A successful `Request`, `Se
 | Feed bytes and signal end of input | `Input`, `InputEnd` |
 | Open a request, send a response or reset a stream | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
 | Read a local write result and free its slot | `Ticket.Observe`, `Ticket.Return` |
-| Hand output to a transport and report progress | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| Hand output to a transport and report progress | `NextOutput`, `Output.Ready`, `Accept`, `AcceptAfterInput`, `Advance`, `Discard` |
 | Keep DATA after the callback and return it later | `DataChunk.Retain`, `DataLoan.Return` |
 | Drain, abort or reuse a connection | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
 | Check stream admission, delivery and output resumption | `Options.Check` |
@@ -197,11 +202,11 @@ The root package also exposes frame, payload, SETTINGS and HPACK helpers. In the
 
 ## Input, output and retention
 
-`Input(p, quantum)` returns the number of bytes consumed. On `iox.ErrMore`, pass `p[n:]` on the next turn. On `iox.ErrWouldBlock`, wait for more input. If the supplied bytes end exactly at a HEADERS frame, `Input` can return `nil` while the field block still awaits CONTINUATION.
+`Input(p, quantum)` returns the number of bytes consumed. If a callback can abort, check `Conn.Closed()` before deciding whether to continue. Stop parsing a closed connection. On `iox.ErrMore`, pass `p[n:]` on the next turn. On `iox.ErrWouldBlock`, wait for more input. If the supplied bytes end exactly at a HEADERS frame, `Input` can return `nil` while the field block still awaits CONTINUATION.
 
 Header fields and DATA are borrowed for the duration of their callbacks. Copy any headers you need later. `DataChunk.Retain` copies DATA into separate storage, leaving transport input free for control frames. Return the loan exactly once, including after a reset or close.
 
-When driving output directly, check `Output.Ready` immediately before submitting the bytes. Call `Accept` once the transport accepts them and `Advance(n, err)` after it releases them. If new SETTINGS block a DATA frame before submission, `Discard` frees the output for control frames and keeps the DATA command queued. [Core execution contract](docs/core.md)
+When driving output directly, check `Output.Ready` just before submission. Once the transport accepts the bytes, call `Accept`. If you have queued peer input, use `AcceptAfterInput(pending)` with the unread byte count. Call `Advance(n, err)` when the transport releases the bytes. If new SETTINGS block a DATA frame before submission, `Discard` frees the output for control frames and keeps the DATA command queued. [Core execution contract](docs/core.md)
 
 ## CONNECT and shutdown
 

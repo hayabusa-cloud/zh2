@@ -92,6 +92,8 @@ server := zh2.Options{
 
 Cada escritura admitida obtiene un ticket. `OnComplete` lo devuelve al terminar la escritura local. Una respuesta completa a `GET /healthz` usa dos tickets, uno para las cabeceras y otro para el cuerpo. Si no puede encolar una escritura, el servicio reinicia el stream afectado.
 
+Para comprobar el sitio antes de elegir una ruta, [envuelva el manejador de solicitudes](docs/native.md#routing-a-server-request) con `route.Apply`. El middleware se ejecuta una sola vez al recibir las cabeceras iniciales. Los datos y los campos finales siguen llegando a las funciones del stream.
+
 Para ejecutar el manejador, importe `code.hybscloud.com/zh2` y `code.hybscloud.com/urex` con sus nombres de paquete y `code.hybscloud.com/zh2/urex` con el alias `h2urex`.
 
 ```go
@@ -120,7 +122,7 @@ La respuesta muestra `HTTP/2 200` y una línea con `ok`. Cambie `-i` por `-I` pa
 
 ### Comprobar el servidor desde un cliente urex
 
-El cliente puede comprobar ese mismo endpoint con `HEAD /healthz`. Asigne a `addr` la dirección del servidor, por ejemplo `127.0.0.1:8080`, e importe `context` y `strconv`. La comprobación abre una sola conexión. Al recibir la primera trama SETTINGS del servidor, `OnReady` envía la solicitud. La respuesta llega por `OnHeaders`. Un `103 Early Hints` deja la comprobación a la espera del estado final.
+Un cliente urex puede comprobar el mismo servidor con `HEAD /healthz`. Asigne a `addr` la dirección del servidor, por ejemplo `127.0.0.1:8080`, e importe `context` y `strconv`. La comprobación abre una sola conexión. Al recibir la primera trama SETTINGS del servidor, `OnReady` envía la solicitud. `OnHeaders` omite `103 Early Hints` y guarda el estado final. La respuesta puede terminar en ese momento o más tarde, incluso con una trama DATA vacía.
 
 ```go
 request := []zh2.Header{
@@ -132,13 +134,15 @@ request := []zh2.Header{
 var (
 	status     int
 	requestErr error
-	ended      bool
+	complete   bool
+	stopped    bool
 )
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
 		_, _, requestErr = c.Request(request, true)
 	},
-	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+		complete = end
 		for _, field := range fields {
 			if field.Name != ":status" {
 				continue
@@ -149,8 +153,9 @@ client := zh2.Options{
 			return
 		}
 	},
-	OnReset: func(zh2.StreamRef, uint32) { ended = true },
-	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnData:  func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
+	OnReset: func(zh2.StreamRef, uint32) { stopped = true },
+	OnClose: func(*zh2.Conn, error) { stopped = true },
 	OnComplete: func(t zh2.Ticket) {
 		result, _ := t.Observe()
 		requestErr = result.Err
@@ -174,7 +179,7 @@ handler := binding.Middleware()(&events)
 
 Pase `handler` y las opciones configuradas a `urex.NewRuntime`. Una vez que `Start` tenga éxito, compruebe el error de `runtime.Connect("tcp4", addr)` y llame a `Poll` desde la misma goroutine. Fije un plazo para la comprobación, use una espera adaptativa cuando `Poll` devuelva `iox.ErrWouldBlock` y comunique cualquier error definitivo de `Poll`.
 
-Consulte primero `status`, incluso después de un reinicio del stream o del cierre de la conexión. El estado esperado es `200` para `/healthz` y `204` para `/ping`. Si `status` sigue a cero, termine la comprobación cuando haya un error de transporte (`transportErr`), un error definitivo de la solicitud (`requestErr`) o un reinicio o cierre (`ended`).
+Consulte primero `complete`. Si vale `true`, lea `status` aunque después se haya reiniciado el stream o cerrado la conexión. El estado esperado es `200` para `/healthz` y `204` para `/ping`. Si antes de completar la respuesta se produce un error de transporte (`transportErr`), un error definitivo de la solicitud (`requestErr`), un reinicio o un cierre (`stopped`), termine la comprobación sin dar por válida la respuesta parcial.
 
 Para reintentar una solicitud rechazada con `iox.ErrWouldBlock` mientras la conexión sigue operativa, guarde el endpoint que devuelve `binding.Endpoint(c)` en `OnReady` y llame a `binding.Request` en ese endpoint cuando vuelva a haber capacidad. Si varias solicitudes comparten la conexión, guarde el resultado de cada `StreamRef` por separado. [Dos solicitudes en una conexión](docs/native.md#waiting-for-a-response)
 
@@ -188,7 +193,7 @@ La integración ejecuta las operaciones del núcleo de forma secuencial desde la
 | Entregar bytes e indicar el fin de la entrada | `Input`, `InputEnd` |
 | Abrir una solicitud, enviar una respuesta o reiniciar un stream | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
 | Leer el resultado de una escritura local y liberar su posición | `Ticket.Observe`, `Ticket.Return` |
-| Entregar la salida al transporte e informar del progreso | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| Entregar la salida al transporte e informar del progreso | `NextOutput`, `Output.Ready`, `Accept`, `AcceptAfterInput`, `Advance`, `Discard` |
 | Conservar DATA tras el callback y devolverlo después | `DataChunk.Retain`, `DataLoan.Return` |
 | Drenar, abortar o reutilizar una conexión | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
 | Comprobar la admisión, la entrega y la reanudación de la salida de un stream | `Options.Check` |
@@ -197,11 +202,11 @@ El paquete raíz también ofrece funciones para tramas, cargas útiles, SETTINGS
 
 ## Entrada, salida y retención de datos
 
-`Input(p, quantum)` devuelve el número de bytes consumidos. Con `iox.ErrMore`, pase `p[n:]` en el siguiente turno. Con `iox.ErrWouldBlock`, espere más bytes de entrada. Si los datos suministrados terminan justo al final de una trama HEADERS, `Input` puede devolver `nil` mientras el bloque de cabeceras aún espera una trama CONTINUATION.
+`Input(p, quantum)` devuelve el número de bytes consumidos. Si un callback puede abortar la conexión, compruebe primero `Conn.Closed()`. Si está cerrada, deje de procesar la entrada. Con `iox.ErrMore`, pase `p[n:]` en el siguiente turno. Con `iox.ErrWouldBlock`, espere más bytes de entrada. Si los datos suministrados terminan justo al final de una trama HEADERS, `Input` puede devolver `nil` mientras el bloque de cabeceras aún espera una trama CONTINUATION.
 
 Las cabeceras y los bytes de DATA se prestan durante sus respectivos callbacks. Copie las cabeceras que vaya a usar después. `DataChunk.Retain` copia DATA en memoria separada y deja libre el búfer de entrada para las tramas de control. Devuelva cada préstamo una sola vez, incluso después de un reinicio del stream o del cierre de la conexión.
 
-Si gestiona la salida directamente, compruebe `Output.Ready` justo antes de enviar los bytes al transporte. Llame a `Accept` cuando el transporte los admita y a `Advance(n, err)` cuando los libere. Si una nueva configuración SETTINGS bloquea una trama DATA antes del envío, `Discard` deja paso a las tramas de control y mantiene el comando DATA en la cola. [Contrato de ejecución del núcleo](docs/core.md)
+Si gestiona la salida directamente, compruebe `Output.Ready` justo antes del envío. Cuando el transporte acepte los bytes, llame a `Accept`. Si hay datos del otro extremo en la cola de entrada, use `AcceptAfterInput(pending)` con la cantidad de bytes pendientes de lectura. Llame a `Advance(n, err)` cuando el transporte libere los bytes enviados. Si una nueva configuración SETTINGS bloquea una trama DATA antes del envío, `Discard` deja paso a las tramas de control y mantiene el comando DATA en la cola. [Contrato de ejecución del núcleo](docs/core.md)
 
 ## CONNECT y cierre
 

@@ -79,35 +79,42 @@ func (cs ConnSettings) ToSettings() []Setting {
 // a subsequent zero is a protocol error (RFC 8441 §3).
 func (cs *ConnSettings) ApplySettings(settings []Setting) error {
 	for _, s := range settings {
-		switch s.ID {
-		case SettingsHeaderTableSize:
-			cs.HeaderTableSize = s.Value
-		case SettingsEnablePush:
-			if s.Value > 1 {
-				return ErrProtocolError
-			}
-			cs.EnablePush = s.Value != 0
-		case SettingsMaxConcurrentStreams:
-			cs.MaxConcurrentStreams = s.Value
-		case SettingsInitialWindowSize:
-			if s.Value > 0x7FFFFFFF {
-				return ErrFlowControlError
-			}
-			cs.InitialWindowSize = s.Value
-		case SettingsMaxFrameSize:
-			if s.Value < 16384 || s.Value > 16777215 {
-				return ErrProtocolError
-			}
-			cs.MaxFrameSize = s.Value
-		case SettingsMaxHeaderListSize:
-			cs.MaxHeaderListSize = s.Value
-			cs.MaxHeaderListSizeSet = true
-		case SettingsEnableConnectProtocol:
-			if s.Value > 1 || cs.EnableConnectProtocol && s.Value == 0 {
-				return ErrProtocolError
-			}
-			cs.EnableConnectProtocol = s.Value != 0
+		if err := cs.applySetting(s); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func (cs *ConnSettings) applySetting(s Setting) error {
+	switch s.ID {
+	case SettingsHeaderTableSize:
+		cs.HeaderTableSize = s.Value
+	case SettingsEnablePush:
+		if s.Value > 1 {
+			return ErrProtocolError
+		}
+		cs.EnablePush = s.Value != 0
+	case SettingsMaxConcurrentStreams:
+		cs.MaxConcurrentStreams = s.Value
+	case SettingsInitialWindowSize:
+		if s.Value > 0x7FFFFFFF {
+			return ErrFlowControlError
+		}
+		cs.InitialWindowSize = s.Value
+	case SettingsMaxFrameSize:
+		if s.Value < 16384 || s.Value > 16777215 {
+			return ErrProtocolError
+		}
+		cs.MaxFrameSize = s.Value
+	case SettingsMaxHeaderListSize:
+		cs.MaxHeaderListSize = s.Value
+		cs.MaxHeaderListSizeSet = true
+	case SettingsEnableConnectProtocol:
+		if s.Value > 1 || cs.EnableConnectProtocol && s.Value == 0 {
+			return ErrProtocolError
+		}
+		cs.EnableConnectProtocol = s.Value != 0
 	}
 	return nil
 }

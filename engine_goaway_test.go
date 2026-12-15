@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +114,7 @@ func TestGoAwayReceiptDuringDrain(t *testing.T) {
 func TestPeerErrorGoAwayAtResponseAdmission(t *testing.T) {
 	const code = zh2.ErrCodeInternalError
 	want := zh2.GoAwayError(code)
-	for _, stage := range []string{"prepared", "accepted", "continuation"} {
+	for _, stage := range []string{"prepared", "accepted", "between", "continuation"} {
 		t.Run(stage, func(t *testing.T) {
 			var stream zh2.StreamRef
 			var callbacks int
@@ -139,18 +140,23 @@ func TestPeerErrorGoAwayAtResponseAdmission(t *testing.T) {
 				}
 			}
 			written := 0
-			if stage == "continuation" {
+			if stage == "between" || stage == "continuation" {
 				written = len(out.Bytes())
 				if err := out.Advance(written, nil); err != nil {
 					t.Fatal(err)
 				}
-				if out, err = c.NextOutput(); err != nil {
-					t.Fatal(err)
+				if stage == "continuation" {
+					if out, err = c.NextOutput(); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			before := bytes.Clone(out.Bytes())
 			if err := input(t, c, wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(0, code))); err != want {
 				t.Fatalf("peer GOAWAY returned %v, want %v", err, want)
+			}
+			if err := stream.Reset(zh2.ErrCodeCancel); err != nil {
+				t.Fatal(err)
 			}
 			if !bytes.Equal(before, out.Bytes()) || callbacks != 0 {
 				t.Fatal("connection failure released the outstanding output")
@@ -238,6 +244,9 @@ func TestPeerErrorGoAwayWithdrawsPrivateData(t *testing.T) {
 	if ready, err := last.Ready(); ready || err != want || c.Closed() {
 		t.Fatalf("withdrawn DATA ready=%t err=%v closed=%t", ready, err, c.Closed())
 	}
+	if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
 	if err := last.Accept(); err != want || !bytes.Equal(last.Bytes(), before) {
 		t.Fatalf("withdrawn DATA admission=%v, bytes=%x", err, last.Bytes())
 	}
@@ -252,6 +261,60 @@ func TestPeerErrorGoAwayWithdrawsPrivateData(t *testing.T) {
 	}
 	if err := body.Return(); err != nil || !c.Retired() {
 		t.Fatalf("return=%v retired=%t", err, c.Retired())
+	}
+}
+
+func TestFailedDrainIgnoresResetFromCompletion(t *testing.T) {
+	const code = zh2.ErrCodeInternalError
+	want := zh2.GoAwayError(code)
+	var streams [2]zh2.StreamRef
+	var callbacks int
+	c := rawServer(t, zh2.Options{
+		OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { streams[s.ID()/2] = s },
+		OnReset:   func(zh2.StreamRef, uint32) { t.Error("reset after peer failure") },
+		OnComplete: func(ticket zh2.Ticket) {
+			callbacks++
+			if r, ok := ticket.Observe(); !ok || !r.Done || r.Err != want || r.WireWritten != 0 {
+				t.Errorf("completion %d = %+v, valid=%t", callbacks, r, ok)
+			}
+			if callbacks == 1 {
+				// The sibling completed while the first response was still borrowed.
+				if err := streams[0].Reset(zh2.ErrCodeCancel); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ticket.Return(); err != nil {
+				t.Fatal(err)
+			}
+		},
+	})
+	for i, id := range []uint32{1, 3} {
+		if err := input(t, c, fieldsWire(id, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := streams[i].SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, i == 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := streams[0].SendData([]byte("body"), true); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := bytes.Clone(out.Bytes())
+	if err := input(t, c, wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(0, code))); err != want {
+		t.Fatal(err)
+	}
+	if ready, err := out.Ready(); ready || err != want || callbacks != 2 || !bytes.Equal(before, out.Bytes()) {
+		t.Errorf("ready=%t err=%v completions=%d", ready, err, callbacks)
+	}
+	if err := out.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameGoAway || callbacks != 3 || !c.Retired() {
+		t.Fatalf("frames=%v completions=%d retired=%t", fs, callbacks, c.Retired())
 	}
 }
 
@@ -331,6 +394,130 @@ func TestPeerGoAwayReasonSurvivesReuse(t *testing.T) {
 	}
 	if msg := retained[len(retained)-1].Error(); !strings.Contains(msg, "0x12345678") {
 		t.Fatalf("missing extension code in diagnostic %q", msg)
+	}
+}
+
+func TestPeerGoAwayRejectsIncreaseWithinSameClientIDs(t *testing.T) {
+	c, last := clientAfterBurst(t, 1, 1, 1)
+	peerGoAway(t, c, last.ID())
+	// Both cutoffs cover only stream 1. The wire limit still increased.
+	frame := wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(2, zh2.ErrCodeNoError))
+	if err := input(t, c, frame); err != zh2.ErrProtocolError {
+		t.Fatalf("increasing last stream ID: %v", err)
+	}
+}
+
+func TestPeerGoAwayTightensCutoff(t *testing.T) {
+	var refused []uint32
+	c := core(t, zh2.ClientRole, zh2.Options{Streams: 3, OnComplete: returning(t),
+		OnReset: func(s zh2.StreamRef, code uint32) {
+			if code == zh2.ErrCodeRefusedStream {
+				refused = append(refused, s.ID())
+			}
+		}})
+	peerLimit(t, c, 3)
+	open := func() zh2.StreamRef {
+		t.Helper()
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outputs(t, c)
+		return s
+	}
+	first, survivor, third := open(), open(), open()
+	if err := input(t, c, wire(zh2.FrameRSTStream, 0, first.ID(), zh2.EncodeRSTStream(zh2.ErrCodeCancel))); err != nil {
+		t.Fatal(err)
+	}
+	fourth := open() // Slot order is now 7, 3, 5.
+	peerGoAway(t, c, 0x7fffffff)
+	peerGoAway(t, c, survivor.ID())
+	if !slices.Equal(refused, []uint32{fourth.ID(), third.ID()}) || !survivor.Valid() {
+		t.Fatalf("refused %v, survivor valid=%t", refused, survivor.Valid())
+	}
+	outputs(t, c)
+
+	// The request has released its capacity, but its reset is still borrowed.
+	if err := survivor.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	held, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := bytes.Clone(held.Bytes())
+	peerGoAway(t, c, 3)
+	if ready, err := held.Ready(); !ready || err != nil {
+		t.Fatalf("unchanged cutoff withdrew reset: %t, %v", ready, err)
+	}
+	peerGoAway(t, c, 2) // Only stream 3 crosses the cutoff.
+	peerGoAway(t, c, 1) // No odd ID crosses.
+	peerGoAway(t, c, 0) // Stream 1 already retired.
+	if ready, err := held.Ready(); ready || err != zh2.ErrStreamReset || !bytes.Equal(before, held.Bytes()) {
+		t.Fatalf("withdrawn reset: ready=%t, err=%v, bytes=%x", ready, err, held.Bytes())
+	}
+	if err := held.Discard(); err != nil || !c.Drained() || survivor.Valid() || len(refused) != 2 {
+		t.Fatalf("discard=%v, drained=%t, valid=%t, refused=%v", err, c.Drained(), survivor.Valid(), refused)
+	}
+}
+
+func TestPeerGoAwayRefusesInSlotOrder(t *testing.T) {
+	// The last slot sits alone in a partial group. Reuse the first slot
+	// so its callback can cancel the last stream before refusal reaches it.
+	const count = 1025
+	var last, newest zh2.StreamRef
+	var abort bool
+	var refused []uint32
+	c := core(t, zh2.ClientRole, zh2.Options{Streams: count, Commands: 1, OnComplete: returning(t),
+		OnReset: func(s zh2.StreamRef, code uint32) {
+			if code != zh2.ErrCodeRefusedStream {
+				return
+			}
+			refused = append(refused, s.ID())
+			if abort {
+				s.Connection().Abort(nil)
+			} else if s.ID() == newest.ID() {
+				if err := last.Reset(zh2.ErrCodeCancel); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}})
+	peerLimit(t, c, count)
+	open := func() zh2.StreamRef {
+		t.Helper()
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outputs(t, c)
+		return s
+	}
+	first := open()
+	for range count - 5 {
+		open()
+	}
+	survivor, retired, older := open(), open(), open()
+	last = open()
+	if err := input(t, c, wire(zh2.FrameRSTStream, 0, first.ID(), zh2.EncodeRSTStream(zh2.ErrCodeCancel))); err != nil {
+		t.Fatal(err)
+	}
+	newest = open()
+	if err := input(t, c, wire(zh2.FrameRSTStream, 0, retired.ID(), zh2.EncodeRSTStream(zh2.ErrCodeCancel))); err != nil {
+		t.Fatal(err)
+	}
+	peerGoAway(t, c, survivor.ID())
+	if !slices.Equal(refused, []uint32{newest.ID(), older.ID()}) || !survivor.Valid() || last.Valid() {
+		t.Fatalf("refused %v, survivor valid=%t, canceled stream valid=%t", refused, survivor.Valid(), last.Valid())
+	}
+	if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameGoAway {
+		t.Fatalf("refusal left a queued reset: %+v", fs)
+	}
+
+	// A callback abort must stop the next pass at its first refusal.
+	abort = true
+	frame := wire(zh2.FrameGoAway, 0, 0, zh2.EncodeGoAway(survivor.ID()-4, zh2.ErrCodeNoError))
+	if err := input(t, c, frame); err != zh2.ErrClosed || len(refused) != 3 || refused[2] != survivor.ID()-2 {
+		t.Fatalf("abort during refusal: err=%v, refused=%v", err, refused)
 	}
 }
 

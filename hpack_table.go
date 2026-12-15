@@ -78,27 +78,25 @@ var staticTable = [61]Header{
 	{"www-authenticate", ""},
 }
 
-// staticEntrySize is the HPACK overhead per entry (32 bytes per RFC 7541 §4.1).
+// HPACK charges each entry for its decoded octets and 32 more bytes (§4.1).
 const staticEntrySize = 32
 
-// dynamicTable implements the HPACK dynamic table as an ordered entry array
-// with eviction per RFC 7541 §2.3.2.
+// The standalone codecs retain strings. A connection owns its field bytes
+// because the source command or decoded field section can be reused.
 type dynamicTable struct {
 	entries []Header
 	size    uint32
 	maxSize uint32
-	storage []byte
-	used    int
+	ring    *fieldRing
 }
 
-func newBoundedTable(size uint32) dynamicTable {
-	return dynamicTable{entries: make([]Header, 0, size/32), maxSize: size, storage: make([]byte, size)}
+func newBoundedTable() dynamicTable {
+	return dynamicTable{ring: new(fieldRing), maxSize: tableBytes}
 }
 
 func (dt *dynamicTable) reset() {
-	clear(dt.entries)
-	dt.entries = dt.entries[:0]
-	dt.size, dt.used, dt.maxSize = 0, 0, uint32(len(dt.storage))
+	dt.ring.next, dt.ring.count, dt.ring.end = 0, 0, 0
+	dt.size, dt.maxSize = 0, tableBytes
 }
 
 func borrowedString(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
@@ -108,41 +106,36 @@ func entrySize(h Header) uint32 {
 	return uint32(len(h.Name)) + uint32(len(h.Value)) + staticEntrySize
 }
 
-// add inserts a header at position 0 (most recent), evicting from the end
-// as needed to maintain the size invariant.
+// add gives a field the newest index, evicting the oldest fields first.
 func (dt *dynamicTable) add(h Header) {
 	sz := entrySize(h)
 	dt.evict(sz)
 	if sz > dt.maxSize {
 		return
 	}
-	if dt.storage != nil {
-		n := len(h.Name) + len(h.Value)
-		copy(dt.storage[n:], dt.storage[:dt.used])
-		copy(dt.storage, h.Name)
-		copy(dt.storage[len(h.Name):], h.Value)
-		off := n
-		for i, old := range dt.entries {
-			dt.entries[i] = Header{borrowedString(dt.storage[off : off+len(old.Name)]), borrowedString(dt.storage[off+len(old.Name) : off+len(old.Name)+len(old.Value)])}
-			off += len(old.Name) + len(old.Value)
-		}
-		h = Header{borrowedString(dt.storage[:len(h.Name)]), borrowedString(dt.storage[len(h.Name):n])}
-		dt.used += n
+	if dt.ring != nil {
+		dt.ring.add(h)
+	} else {
+		dt.entries = append(dt.entries, Header{})
+		copy(dt.entries[1:], dt.entries[:len(dt.entries)-1])
+		dt.entries[0] = h
 	}
-	dt.entries = append(dt.entries, Header{})
-	copy(dt.entries[1:], dt.entries[:len(dt.entries)-1])
-	dt.entries[0] = h
 	dt.size += sz
 }
 
 // evict removes entries from the end until there is room for need bytes.
 func (dt *dynamicTable) evict(need uint32) {
+	if r := dt.ring; r != nil {
+		for dt.size+need > dt.maxSize && r.count != 0 {
+			r.count--
+			last := r.at(r.count)
+			dt.size -= uint32(last.name+last.value) + staticEntrySize
+		}
+		return
+	}
 	for dt.size+need > dt.maxSize && len(dt.entries) > 0 {
 		last := dt.entries[len(dt.entries)-1]
 		dt.size -= entrySize(last)
-		if dt.storage != nil {
-			dt.used -= len(last.Name) + len(last.Value)
-		}
 		dt.entries[len(dt.entries)-1] = Header{}
 		dt.entries = dt.entries[:len(dt.entries)-1]
 	}
@@ -150,8 +143,8 @@ func (dt *dynamicTable) evict(need uint32) {
 
 // setMaxSize updates the dynamic table capacity and evicts as needed.
 func (dt *dynamicTable) setMaxSize(maxSize uint32) {
-	if dt.storage != nil {
-		maxSize = min(maxSize, uint32(len(dt.storage)))
+	if dt.ring != nil {
+		maxSize = min(maxSize, tableBytes)
 	}
 	dt.maxSize = maxSize
 	dt.evict(0)
@@ -162,6 +155,9 @@ func (dt *dynamicTable) setMaxSize(maxSize uint32) {
 // the combined index). nameMatch=true means the name matched but value
 // did not.
 func (dt *dynamicTable) lookup(name, value string) (int, bool) {
+	if dt.ring != nil {
+		return dt.ring.lookup(name, value)
+	}
 	nameIdx := -1
 	for i, e := range dt.entries {
 		if e.Name == name {

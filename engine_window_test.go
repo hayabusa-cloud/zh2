@@ -117,6 +117,419 @@ func TestCoreBlockedDataPrecedesReusedTrailerSlot(t *testing.T) {
 	}
 }
 
+// A blocked oldest upload lets a sibling complete from the middle of
+// the admission order. Its callback immediately reuses the freed slot.
+func TestCoreOldestCommandAfterSlotReuse(t *testing.T) {
+	var streams [3]zh2.StreamRef
+	var middle zh2.Ticket
+	c := core(t, zh2.ClientRole, zh2.Options{
+		Streams: 3, Commands: 3,
+		OnComplete: func(ticket zh2.Ticket) {
+			if err := ticket.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if ticket == middle {
+				if _, err := streams[1].SendData(nil, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+	})
+	settings := zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsInitialWindowSize, Value: 1}})
+	if err := input(t, c, wire(zh2.FrameSettings, 0, 0, settings)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range streams {
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams[i] = s
+	}
+	outputs(t, c)
+	send := func(i int, data string) zh2.Ticket {
+		t.Helper()
+		ticket, err := streams[i].SendData([]byte(data), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ticket
+	}
+	first := send(0, "ab")
+	middle = send(1, "c")
+	send(2, "d")
+	next := func(i int, payload string) {
+		t.Helper()
+		out, err := c.NextOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, _, err := zh2.ParseFrame(out.Bytes())
+		if err != nil || f.Type != zh2.FrameData || f.StreamID != streams[i].ID() || string(f.Payload) != payload {
+			t.Fatalf("want stream %d payload %q, got %+v, %v", streams[i].ID(), payload, f, err)
+		}
+		if err := out.Advance(len(out.Bytes()), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next(0, "a")
+	next(1, "c")
+	if r, ok := first.Observe(); !ok || r.Done || r.Written != 1 || r.WireWritten != 10 {
+		t.Fatalf("partial command: %+v, %v", r, ok)
+	}
+	if _, ok := middle.Observe(); ok {
+		t.Fatal("returned ticket still resolves")
+	}
+	if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, streams[0].ID(), []byte{0, 0, 0, 1})); err != nil {
+		t.Fatal(err)
+	}
+	next(0, "b")
+	next(2, "d")
+	next(1, "")
+	if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+		t.Fatalf("extra output: %v", err)
+	}
+}
+
+// Each window can become usable first. The second grant must expose
+// the queued DATA even if the owner polled between every update.
+func TestBlockedDataBothWindows(t *testing.T) {
+	for _, first := range []string{"stream", "connection"} {
+		t.Run(first, func(t *testing.T) {
+			wakes := 0
+			c := core(t, zh2.ClientRole, zh2.Options{
+				Streams: 1, Commands: 1, Wake: func() { wakes++ },
+			})
+			peerLimit(t, c, 1)
+			s, opening, err := c.Request(requestFields, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			blocked := func() {
+				t.Helper()
+				if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+					t.Fatalf("expected blocked DATA, got %v", err)
+				}
+			}
+			if _, err := s.SendData(nil, false); err != iox.ErrWouldBlock {
+				t.Fatalf("held command slot: %v", err)
+			}
+			wakes = 0
+			if err := opening.Return(); err != nil || wakes != 1 {
+				t.Fatalf("return: err=%v wakes=%d", err, wakes)
+			}
+			blocked()
+			// Spend both windows, then reduce the stream window to -1.
+			sent, err := s.SendData(make([]byte, 65535), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			if err := sent.Return(); err != nil {
+				t.Fatal(err)
+			}
+			settings := zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsInitialWindowSize, Value: 65534}})
+			if err := input(t, c, wire(zh2.FrameSettings, 0, 0, settings)); err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			last, err := s.SendData([]byte("xy"), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocked()
+			grant := func(id, n uint32) {
+				t.Helper()
+				wakes = 0
+				err := input(t, c, wire(zh2.FrameWindowUpdate, 0, id, zh2.EncodeWindowUpdate(n)))
+				if err != nil || wakes != 1 {
+					t.Fatalf("grant %d on %d: err=%v wakes=%d", n, id, err, wakes)
+				}
+			}
+			a, b := s.ID(), uint32(0)
+			if first == "connection" {
+				a, b = b, a
+			}
+			grant(s.ID(), 1) // zero stream credit
+			blocked()
+			grant(a, 1)
+			blocked()
+			grant(a, 1) // keep both bytes for the eventual frame
+			blocked()
+			grant(b, 2)
+			fs := outputs(t, c)
+			if len(fs) != 1 || fs[0].Type != zh2.FrameData || fs[0].StreamID != s.ID() ||
+				!fs[0].HasFlag(zh2.FlagEndStream) || string(fs[0].Payload) != "xy" {
+				t.Fatalf("after both grants: %+v", fs)
+			}
+			if err := last.Return(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A grant can run while both an opening and an upload are blocked.
+// Releasing one condition must expose just its command. If both become
+// usable between probes, the older request wins.
+func TestCoreCommandGates(t *testing.T) {
+	for _, first := range []string{"opening", "data", "both"} {
+		t.Run(first, func(t *testing.T) {
+			c := core(t, zh2.ClientRole, zh2.Options{Streams: 3, Commands: 3, OnComplete: returning(t)})
+			peerLimit(t, c, 3)
+			open := func() zh2.StreamRef {
+				t.Helper()
+				s, _, err := c.Request(requestFields, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			upload, drain := open(), open()
+			outputs(t, c)
+			if _, err := drain.SendData(make([]byte, 65535), false); err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			waiting := open()
+			peerLimit(t, c, 2)
+			if _, err := upload.SendData([]byte("x"), true); err != nil {
+				t.Fatal(err)
+			}
+			if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameSettings {
+				t.Fatalf("expected only SETTINGS acknowledgment, got %+v", fs)
+			}
+			if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders, upload.ID(), []byte{0x88})); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := input(t, c, wire(zh2.FrameData, 0, upload.ID(), []byte("y"))); err != nil {
+					t.Fatal(err)
+				}
+				if fs := outputs(t, c); len(fs) != 2 || fs[0].Type != zh2.FrameWindowUpdate || fs[1].Type != zh2.FrameWindowUpdate {
+					t.Fatalf("expected only grants, got %+v", fs)
+				}
+			}
+			// Empty DATA needs neither permission.
+			if _, err := drain.SendData(nil, true); err != nil {
+				t.Fatal(err)
+			}
+			if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameData || fs[0].StreamID != drain.ID() ||
+				len(fs[0].Payload) != 0 || !fs[0].HasFlag(zh2.FlagEndStream) {
+				t.Fatalf("expected empty DATA, got %+v", fs)
+			}
+			credit := func() {
+				if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, 0, zh2.EncodeWindowUpdate(1))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(ids ...uint32) {
+				t.Helper()
+				fs := outputs(t, c)
+				if len(fs) != 0 && fs[0].Type == zh2.FrameSettings {
+					fs = fs[1:]
+				}
+				if len(fs) != len(ids) {
+					t.Fatalf("want streams %v, got %+v", ids, fs)
+				}
+				for i, id := range ids {
+					f := fs[i]
+					if f.StreamID != id || (id == waiting.ID() && f.Type != zh2.FrameHeaders) ||
+						(id == upload.ID() && (f.Type != zh2.FrameData || string(f.Payload) != "x")) {
+						t.Fatalf("want streams %v, got %+v", ids, fs)
+					}
+				}
+			}
+			switch first {
+			case "opening":
+				peerLimit(t, c, 3)
+				check(waiting.ID())
+				credit()
+				check(upload.ID())
+			case "data":
+				credit()
+				check(upload.ID())
+				peerLimit(t, c, 3)
+				check(waiting.ID())
+			case "both":
+				credit()
+				peerLimit(t, c, 3)
+				check(waiting.ID(), upload.ID())
+			}
+		})
+	}
+}
+
+// The command after the first empty frame is itself empty, but it
+// cannot pass the blocked upload on its stream. Reuse the freed slot
+// before granting credit to check both stream order and command age.
+func TestCoreCommandBehindBlockedUpload(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{Streams: 4, Commands: 4, OnComplete: returning(t)})
+	peerLimit(t, c, 4)
+	open := func() zh2.StreamRef {
+		t.Helper()
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	a, b, first, second := open(), open(), open(), open()
+	outputs(t, c)
+	exhaustConnectionWindow(t, c, b)
+	queue := func(s zh2.StreamRef, data []byte) {
+		t.Helper()
+		if _, err := s.SendData(data, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue(a, []byte("a"))
+	queue(b, nil)
+	queue(a, nil)
+	queue(b, nil)
+	admitScheduledFrame(t, c, zh2.FrameData, b.ID(), 0)
+	queue(b, []byte("b"))
+
+	// A command turn falls between the two resets. The first empty
+	// frame on a still waits even though the second reset is pending.
+	id1, id2 := first.ID(), second.ID()
+	if err := first.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameRSTStream, id1, 0)
+	admitScheduledFrame(t, c, zh2.FrameData, b.ID(), 0)
+	admitScheduledFrame(t, c, zh2.FrameRSTStream, id2, 0)
+	if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+		t.Fatalf("blocked upload: %v", err)
+	}
+	if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, 0, zh2.EncodeWindowUpdate(2))); err != nil {
+		t.Fatal(err)
+	}
+	fs := outputs(t, c)
+	if len(fs) != 3 || fs[0].StreamID != a.ID() || string(fs[0].Payload) != "a" ||
+		fs[1].StreamID != a.ID() || len(fs[1].Payload) != 0 ||
+		fs[2].StreamID != b.ID() || string(fs[2].Payload) != "b" {
+		t.Fatalf("expected upload, empty frame, then reused ticket: %+v", fs)
+	}
+}
+
+// A younger command can run while an opening and a DATA frame wait.
+// Exposing its successor and reusing its ticket must preserve both waits.
+func TestCoreCommandPrefix(t *testing.T) {
+	for _, first := range []string{"opening", "data", "both"} {
+		t.Run(first, func(t *testing.T) {
+			c := core(t, zh2.ClientRole, zh2.Options{Streams: 3, Commands: 4, OnComplete: returning(t)})
+			peerLimit(t, c, 3)
+			open := func() zh2.StreamRef {
+				t.Helper()
+				s, _, err := c.Request(requestFields, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			upload, drain := open(), open()
+			outputs(t, c)
+			exhaustConnectionWindow(t, c, drain)
+			waiting := open()
+			peerLimit(t, c, 2)
+			admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+			if _, err := upload.SendData([]byte("x"), true); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, err := drain.SendData(nil, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			admitScheduledFrame(t, c, zh2.FrameData, drain.ID(), 0)
+			if _, err := drain.SendData(nil, true); err != nil {
+				t.Fatal(err)
+			}
+			admitScheduledFrame(t, c, zh2.FrameData, drain.ID(), 0)
+
+			credit := func() {
+				if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, 0, zh2.EncodeWindowUpdate(1))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allowOpening := func() {
+				peerLimit(t, c, 3)
+				admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+				admitScheduledFrame(t, c, zh2.FrameHeaders, waiting.ID(), 0)
+			}
+			switch first {
+			case "opening":
+				allowOpening()
+				credit()
+				admitScheduledFrame(t, c, zh2.FrameData, upload.ID(), 0)
+			case "data":
+				credit()
+				admitScheduledFrame(t, c, zh2.FrameData, upload.ID(), 0)
+				allowOpening()
+			case "both":
+				credit()
+				allowOpening()
+				admitScheduledFrame(t, c, zh2.FrameData, upload.ID(), 0)
+			}
+			admitScheduledFrame(t, c, zh2.FrameData, drain.ID(), 0)
+		})
+	}
+}
+
+// Connection credit can unblock an older command without marking its
+// stream. Its age still takes precedence over the next empty frame.
+func TestCoreOldestCommandAfterConnectionCredit(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{Commands: 3, OnComplete: returning(t)})
+	if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	open := func() zh2.StreamRef {
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outputs(t, c)
+		return s
+	}
+	a, b, drain := open(), open(), open()
+	if _, err := drain.SendData(make([]byte, 65535), true); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if _, err := a.SendData([]byte("a"), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, end := range []bool{false, true} {
+		if _, err := b.SendData(nil, end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := zh2.ParseFrame(out.Bytes())
+	if err != nil || f.Type != zh2.FrameData || f.StreamID != b.ID() || f.HasFlag(zh2.FlagEndStream) {
+		t.Fatalf("expected the first empty frame, got %+v, %v", f, err)
+	}
+	if err := out.Advance(len(out.Bytes()), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, 0, []byte{0, 0, 0, 1})); err != nil {
+		t.Fatal(err)
+	}
+	fs := outputs(t, c)
+	if len(fs) != 2 || fs[0].StreamID != a.ID() || string(fs[0].Payload) != "a" ||
+		fs[1].StreamID != b.ID() || !fs[1].HasFlag(zh2.FlagEndStream) {
+		t.Fatalf("after connection credit: %+v", fs)
+	}
+}
+
 func TestCoreResetPrecedesOldestEligibleStreamHead(t *testing.T) {
 	c := core(t, zh2.ClientRole, zh2.Options{Streams: 3, Commands: 3, OnComplete: returning(t)})
 	if err := input(t, c, wire(zh2.FrameSettings, 0, 0, nil)); err != nil {
@@ -205,6 +618,90 @@ func TestCoreResetUnlinksOutstandingCommandsBeforeCallback(t *testing.T) {
 		frames[1].Type != zh2.FrameData || frames[1].StreamID != sibling.ID() || string(frames[1].Payload) != "s" {
 		t.Fatalf("after reset: reused=%v frames=%+v", reused, frames)
 	}
+}
+
+// Park commands across both levels of the slot index. Slot order must
+// not displace an older command when a single setting wakes them all.
+func TestCoreOutputCandidates(t *testing.T) {
+	const n = 4097
+	c := core(t, zh2.ClientRole, zh2.Options{
+		Streams: n, Commands: 8, Loans: 1, OnComplete: returning(t),
+	})
+	feed := func(typ uint8, id uint32, payload []byte) {
+		t.Helper()
+		if err := input(t, c, wire(typ, 0, id, payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feed(zh2.FrameSettings, 0, zh2.EncodeSettings([]zh2.Setting{
+		{ID: zh2.SettingsMaxConcurrentStreams, Value: n},
+		{ID: zh2.SettingsInitialWindowSize, Value: 0},
+	}))
+	outputs(t, c)
+	streams := make([]zh2.StreamRef, n)
+	for i := range streams {
+		s, _, err := c.Request(requestFields, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams[i] = s
+		out, err := c.NextOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Advance(len(out.Bytes()), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(i int, data string) {
+		t.Helper()
+		if _, err := streams[i].SendData([]byte(data), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	order := []int{4096, 64, 4095, 0, 63}
+	for _, i := range order {
+		send(i, "x")
+	}
+	quiet := func() {
+		t.Helper()
+		if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+			t.Fatalf("expected a blocked probe, got %v", err)
+		}
+	}
+	quiet()
+	feed(zh2.FrameWindowUpdate, 0, []byte{0, 0, 0, 1})
+	quiet()
+	send(65, "")
+	if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameData || fs[0].StreamID != streams[65].ID() || !fs[0].HasFlag(zh2.FlagEndStream) {
+		t.Fatalf("empty end at zero credit: %+v", fs)
+	}
+	feed(zh2.FrameSettings, 0, zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsInitialWindowSize, Value: 1}}))
+	fs := outputs(t, c)
+	if len(fs) != len(order)+1 || fs[0].Type != zh2.FrameSettings || !fs[0].HasFlag(zh2.FlagACK) {
+		t.Fatalf("expected ACK then %d commands, got %+v", len(order), fs)
+	}
+	for j, i := range order {
+		f := fs[j+1]
+		if f.Type != zh2.FrameData || f.StreamID != streams[i].ID() || string(f.Payload) != "x" || !f.HasFlag(zh2.FlagEndStream) {
+			t.Fatalf("command %d for stream %d, got %+v", j, streams[i].ID(), f)
+		}
+	}
+
+	// Leave a high slot marked across abort. A new connection initially
+	// has no slots and must not inspect any from the previous generation.
+	if err := streams[n-1].Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	c.Abort(zh2.ErrClosed)
+	if err := c.Reuse(zh2.ClientRole); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	quiet()
 }
 
 func TestCorePreparedDataWindowLimit(t *testing.T) {

@@ -38,7 +38,7 @@ jobs:
       - name: Test and cross-build the core and request routing
         run: |
           go version
-          go test -mod=readonly -timeout 120s -count=1 . ./route
+          go test -mod=readonly -timeout 120s -count=1 . ./route ./internal/slots
           GOOS=windows GOARCH=amd64 go build -mod=readonly . ./route
           GOOS=darwin GOARCH=arm64 go build -mod=readonly . ./route
       - name: Check formatting, modules and native build targets
@@ -92,6 +92,6 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           use_oidc: true
-          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/route.out,${{ runner.temp }}/zh2-results/urex.out
+          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/route.out,${{ runner.temp }}/zh2-results/slots.out,${{ runner.temp }}/zh2-results/urex.out
           disable_search: true
           fail_ci_if_error: true

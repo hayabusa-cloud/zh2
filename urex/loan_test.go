@@ -19,8 +19,13 @@ import (
 
 func TestNativeLoanReturnAfterStreamReuse(t *testing.T) {
 	var held []zh2.DataLoan
+	var first, current zh2.StreamRef
 	rt, _ := native(t, zh2.Options{Streams: 1, Loans: 2,
-		OnData: func(_ zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
+		OnData: func(s zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
+			if len(held) == 0 {
+				first = s
+			}
+			current = s
 			loan, err := chunk.Retain()
 			if err != nil {
 				t.Fatal(err)
@@ -105,7 +110,10 @@ func TestNativeLoanReturnAfterStreamReuse(t *testing.T) {
 		}
 	}
 	if len(held) != 2 || string(held[0].Bytes()) != "a" || string(held[1].Bytes()) != "bc" {
-		t.Fatalf("two stream generations must retain distinct payloads, held %d", len(held))
+		t.Fatalf("two streams must retain distinct payloads, held %d", len(held))
+	}
+	if first.ID() != 1 || current.ID() != 3 || first.Valid() || first.Reset(zh2.ErrCodeCancel) != zh2.ErrStale || !current.Valid() {
+		t.Fatal("stream 1 must be stale while its DATA is retained and stream 3 is live")
 	}
 	grant := func(stream, amount uint32) {
 		t.Helper()

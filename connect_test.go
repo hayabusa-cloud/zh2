@@ -52,6 +52,9 @@ func TestWebSocketConnectTarget(t *testing.T) {
 		{"https", "example.test", "chat", "", false},
 		{"https", "example.test", "*", "", false},
 		{"https", "example.test", "/chat#topic", "", false},
+		{"https", "example.test", "/chat?room=%5B1%5d", "", true},
+		{"https", "example.test", "/chat?room=[1]", "", false},
+		{"https", "example.test", "/chat/%", "", false},
 		{"https", "user@example.test", "/chat", "", false},
 		{"https", "example.test", "/chat", "other.test", false},
 	} {
@@ -261,7 +264,7 @@ func TestConnectResponseInvalidStatus(t *testing.T) {
 
 func TestConnectResponseWithEndStream(t *testing.T) {
 	s := zh2.Stream{State: zh2.StreamOpen}
-	for _, status := range []string{"101", "103"} {
+	for _, status := range []string{"101", "103", "2xx"} {
 		if _, err := s.SendConnectResponse(status, true); err != zh2.ErrConnectInvalidStatus || s.State != zh2.StreamOpen {
 			t.Fatalf("status %s: state=%v err=%v", status, s.State, err)
 		}
@@ -271,6 +274,9 @@ func TestConnectResponseWithEndStream(t *testing.T) {
 	}
 	if err := s.RecvEndStream(); err != nil || s.State != zh2.StreamClosed {
 		t.Fatalf("peer FIN: state=%v err=%v", s.State, err)
+	}
+	if fields, err := s.SendConnectResponse("200", false); err != zh2.ErrInvalidTransition || fields != nil || s.State != zh2.StreamClosed {
+		t.Fatalf("second response on closed stream: fields=%v state=%v err=%v", fields, s.State, err)
 	}
 }
 

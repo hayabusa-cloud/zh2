@@ -4,86 +4,22 @@
 
 package zh2
 
-import (
-	"math/bits"
-
-	"code.hybscloud.com/iox"
-)
-
-// Each bit marks an available slot or a nonempty child word. The default
-// pool fits in root. Larger pools need one or two levels below it.
-type commandSlots struct {
-	root   uint64
-	levels *[2][]uint64 // leaf words first
-}
-
-func newCommandSlots(count int) commandSlots {
-	var p commandSlots
-	if count > 64 {
-		p.levels = new([2][]uint64)
-		for h := range p.levels {
-			n := (count + 63) / 64
-			words := make([]uint64, n)
-			for i := range words {
-				words[i] = ^uint64(0) >> (64 - min(64, count-64*i))
-			}
-			p.levels[h] = words
-			count = n
-			if count <= 64 {
-				break
-			}
-		}
-	}
-	p.root = ^uint64(0) >> (64 - count)
-	return p
-}
-
-func (p *commandSlots) first() int {
-	if p.root == 0 {
-		return -1
-	}
-	i := bits.TrailingZeros64(p.root)
-	if levels := p.levels; levels != nil {
-		if groups := levels[1]; len(groups) != 0 {
-			i = 64*i + bits.TrailingZeros64(groups[i])
-		}
-		i = 64*i + bits.TrailingZeros64(levels[0][i])
-	}
-	return i
-}
-
-// Toggle once on reservation and once on a return that can serve a new
-// generation. A parent bit changes only when the child crosses empty.
-func (p *commandSlots) toggle(i int) {
-	if levels := p.levels; levels != nil {
-		for _, words := range levels {
-			if len(words) == 0 {
-				break
-			}
-			group := i / 64
-			before := words[group]
-			after := before ^ (uint64(1) << (i % 64))
-			words[group] = after
-			if before != 0 && after != 0 {
-				return
-			}
-			i = group
-		}
-	}
-	p.root ^= uint64(1) << i
-}
+import "code.hybscloud.com/iox"
 
 type command struct {
-	generation                uint64
-	streamGeneration          uint64
-	stream, prev, next        uint16 // stream index, then unfinished command links (slot plus one)
-	used, done, end           bool
-	kind                      uint8
-	err                       error
-	data                      []byte
-	headers                   []Header
-	pos, written, wireWritten int
-	order                     uint64
+	generation      uint64
+	order           uint64
+	written         uint32 // DATA payload is bounded by CommandBytes
+	stream          uint16
+	prev, next      uint16 // unfinished on the same stream, slot plus one
+	older, newer    uint16 // unfinished on the connection, slot plus one
+	resetNext       uint16 // temporary link within a page during stream reset
+	used, done, end bool
+	kind            uint8
+	err             error
+	headers         []Header
+	size, pos       int // DATA or encoded field block length and fully released payload prefix
+	wireWritten     int
 }
 
 // Result separates logical completion from release of the command's source.
@@ -121,7 +57,7 @@ func (t Ticket) Observe() (Result, bool) {
 	if x == nil {
 		return Result{}, false
 	}
-	return Result{x.done, true, x.written, x.wireWritten, x.err}, true
+	return Result{x.done, true, int(x.written), x.wireWritten, x.err}, true
 }
 
 // Return reclaims a completed command. Copies become stale together.
@@ -137,11 +73,12 @@ func (t Ticket) Return() error {
 	x.err = nil
 	x.used = false
 	if x.generation != ^uint64(0) {
-		t.conn.freeCommands.toggle(t.slot)
+		t.conn.freeCommands.Add(t.slot)
 	}
 	t.conn.holds--
-	x.data, x.headers = x.data[:0], x.headers[:0]
-	t.conn.wake()
+	x.headers = x.headers[:0]
+	// Completion already unlinked this command. Only admission gains capacity.
+	t.conn.notifyOwner()
 	return nil
 }
 
@@ -153,25 +90,64 @@ func (c *Conn) availableCommand() int {
 	if c.serial == ^uint64(0) {
 		return -1
 	}
-	return c.freeCommands.first()
+	return c.freeCommands.First()
 }
 
-func (c *Conn) reserveCommand(slot, stream int, kind uint8, end bool) *command {
+// A new head or restored stream window can enable an older command.
+func (c *Conn) markHead(stream int) {
+	s := &c.streams[stream]
+	if gate := c.headGate(s); gate != noCommand {
+		c.candidates.Add(stream)
+		c.commandCursor[gate] = c.older(c.commandCursor[gate], s.commandHead)
+	}
+}
+
+func (c *Conn) commandStart(slot int) int { return c.blockSize + slot*c.commandStride }
+
+// The first frame header precedes the admitted bytes. Field names and
+// values stay here while the encoder writes to the shared field block.
+func (c *Conn) commandStorage(slot int) []byte {
+	start := c.commandStart(slot)
+	end := start + c.commandStride
+	return c.output[start+frameHeaderSize : end : end]
+}
+
+func (c *Conn) reserveCommand(slot, stream int, kind uint8, payload []byte, end bool) *command {
 	x := &c.commands[slot]
-	c.freeCommands.toggle(slot)
-	data, headers, gen := x.data[:0], x.headers[:0], x.generation+1
+	c.freeCommands.Remove(slot)
+	if kind == FrameData {
+		copy(c.commandStorage(slot), payload)
+	}
 	s := &c.streams[stream]
 	c.serial++
-	*x = command{used: true, generation: gen, stream: uint16(stream), streamGeneration: s.generation, prev: s.commandTail,
-		kind: kind, end: end, data: data, headers: headers, order: c.serial}
+	*x = command{used: true, generation: x.generation + 1, stream: uint16(stream), prev: s.commandTail,
+		kind: kind, end: end, size: len(payload), headers: x.headers[:0], order: c.serial, older: c.newest}
 	c.holds++
-	s.commandTail = uint16(slot + 1)
+	c.newest = uint16(slot + 1)
+	if x.older != 0 {
+		c.commands[x.older-1].newer = c.newest
+	}
+	s.commandTail = c.newest
 	if x.prev != 0 {
 		c.commands[x.prev-1].next = s.commandTail
 	} else {
 		s.commandHead = s.commandTail
+		c.markHead(stream)
 	}
 	return x
+}
+
+// Once admission stops, callbacks can only shrink the unfinished set.
+// Its sole member is already in slot order, even if it awaits a receipt.
+func (c *Conn) commandRange() (uint16, uint16) {
+	last := c.newest
+	if last == 0 {
+		return 0, 0
+	}
+	if c.commands[last-1].older == 0 {
+		return last - 1, last
+	}
+	return 0, uint16(len(c.commands))
 }
 
 func (c *Conn) complete(i int, err error) {
@@ -181,18 +157,35 @@ func (c *Conn) complete(i int, err error) {
 	}
 	x.done, x.err = true, err
 	s := &c.streams[x.stream]
-	// Reset can settle commands out of order. Unlink before exposing the
-	// ticket to a completion callback, which may immediately reuse its slot.
+	// Unlink from both orders before a callback can reuse this slot.
+	// A reset or a blocked sibling can settle commands out of order.
+	for gate := range c.commandCursor {
+		if c.commandCursor[gate] == uint16(i+1) {
+			c.commandCursor[gate] = x.newer
+		}
+	}
+	if x.older != 0 {
+		c.commands[x.older-1].newer = x.newer
+	}
+	if x.newer != 0 {
+		c.commands[x.newer-1].older = x.older
+	} else {
+		c.newest = x.older
+	}
 	if x.prev != 0 {
 		c.commands[x.prev-1].next = x.next
 	} else {
 		s.commandHead = x.next
+		if x.next != 0 {
+			c.markHead(int(x.stream))
+		}
 	}
 	if x.next != 0 {
 		c.commands[x.next-1].prev = x.prev
 	} else {
 		s.commandTail = x.prev
 	}
+	c.releaseClosedRequest(s)
 	c.reap(int(x.stream))
 	if c.opts.OnComplete != nil {
 		c.opts.OnComplete(c.ticket(i))

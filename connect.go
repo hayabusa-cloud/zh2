@@ -19,14 +19,6 @@ var (
 	ErrConnectInvalidStatus = errors.New("zh2: extended CONNECT invalid response status")
 )
 
-const (
-	pseudoMethod uint8 = 1 << iota
-	pseudoProtocol
-	pseudoScheme
-	pseudoPath
-	pseudoAuthority
-)
-
 // ConnectRequest holds the pseudo-headers for an Extended CONNECT
 // request per RFC 8441 §4.
 type ConnectRequest struct {
@@ -45,113 +37,113 @@ func ValidateConnectRequest(headers []Header, enabled bool) (ConnectRequest, err
 		return ConnectRequest{}, ErrConnectNotEnabled
 	}
 
-	var method, protocol, scheme, path, authority string
-	var seen uint8
-	seenRegular := false
-
-	for _, h := range headers {
-		if !validHTTP2FieldName(h.Name) || !validHTTP2FieldValue(h.Value) || invalidConnectionSpecificField(h.Name, h.Value, true) {
-			return ConnectRequest{}, ErrConnectInvalidField
-		}
-		if h.Name[0] == ':' {
-			if seenRegular {
-				return ConnectRequest{}, ErrConnectInvalidField
-			}
-			bit := pseudoHeaderBit(h.Name)
-			if bit == 0 || seen&bit != 0 {
-				return ConnectRequest{}, ErrConnectInvalidField
-			}
-			seen |= bit
-		} else {
-			seenRegular = true
-		}
-		switch h.Name {
-		case ":method":
-			method = h.Value
-		case ":protocol":
-			protocol = h.Value
-		case ":scheme":
-			scheme = h.Value
-		case ":path":
-			path = h.Value
-		case ":authority":
-			authority = h.Value
-		case "sec-websocket-key", "sec-websocket-accept":
+	target := requestTarget{fields: headers}
+	fields, ok := target.readPseudo()
+	if !ok || target.value(target.method) != "CONNECT" {
+		return ConnectRequest{}, ErrConnectInvalidField
+	}
+	for _, h := range fields {
+		if !validRequestField(h) || h.Name == "sec-websocket-key" || h.Name == "sec-websocket-accept" {
 			return ConnectRequest{}, ErrConnectInvalidField
 		}
 	}
-
-	if method != "CONNECT" {
-		return ConnectRequest{}, ErrConnectInvalidField
+	req := ConnectRequest{
+		Protocol:  target.value(target.protocol),
+		Scheme:    target.value(target.scheme),
+		Path:      target.value(target.path),
+		Authority: target.value(target.authority),
 	}
-	if protocol == "" {
+	if req.Protocol == "" {
 		return ConnectRequest{}, ErrConnectMissingField
 	}
-	if protocol != "websocket" {
+	if req.Protocol != "websocket" {
 		return ConnectRequest{}, ErrConnectInvalidField
 	}
-	if scheme == "" || path == "" || authority == "" {
+	if req.Scheme == "" || req.Path == "" || req.Authority == "" {
 		return ConnectRequest{}, ErrConnectMissingField
 	}
-	if !(strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")) || validateTarget(headers, ClientRole) != nil {
+	if !strings.EqualFold(req.Scheme, "http") && !strings.EqualFold(req.Scheme, "https") {
 		return ConnectRequest{}, ErrConnectInvalidField
 	}
-
-	return ConnectRequest{
-		Protocol:  protocol,
-		Scheme:    scheme,
-		Path:      path,
-		Authority: authority,
-	}, nil
+	if !validDestination("CONNECT", req.Scheme, req.Path, req.Authority, fields) {
+		return ConnectRequest{}, ErrConnectInvalidField
+	}
+	return req, nil
 }
 
-func validateRegularRequestHeaders(headers []Header, role Role) (string, error) {
-	var method string
-	var seen uint8
-	seenRegular := false
+// requestTarget records one-based positions in the pseudo-field prefix.
+// Zero distinguishes an absent field from a present field with an empty value.
+type requestTarget struct {
+	fields                                    []Header
+	method, scheme, path, authority, protocol uint8
+}
 
-	for _, h := range headers {
-		if !validHTTP2FieldName(h.Name) || !validHTTP2FieldValue(h.Value) || invalidConnectionSpecificField(h.Name, h.Value, true) {
-			return "", ErrProtocolError
+// readPseudo recognizes the five exact names, so an accepted prefix has at
+// most five entries. A pseudo-field after this prefix fails validRequestField.
+func (r *requestTarget) readPseudo() ([]Header, bool) {
+	for i, h := range r.fields {
+		if len(h.Name) == 0 || h.Name[0] != ':' {
+			return r.fields[i:], true
 		}
-		if h.Name[0] != ':' {
-			seenRegular = true
-			continue
+		var pos *uint8
+		switch h.Name {
+		case ":method":
+			pos = &r.method
+		case ":protocol":
+			pos = &r.protocol
+		case ":scheme":
+			pos = &r.scheme
+		case ":path":
+			pos = &r.path
+		case ":authority":
+			pos = &r.authority
+		default:
+			return nil, false
 		}
-		if seenRegular {
-			return "", ErrProtocolError
+		if *pos != 0 || !validHTTP2FieldValue(h.Value) {
+			return nil, false
 		}
-		bit := pseudoHeaderBit(h.Name)
-		if bit == 0 || seen&bit != 0 {
-			return "", ErrProtocolError
-		}
-		if bit == pseudoProtocol {
-			return "", ErrProtocolError
-		}
-		seen |= bit
-		if h.Name == ":method" {
-			method = h.Value
-		}
-		if bit == pseudoAuthority && h.Value == "" && (role == ClientRole || headerValue(headers, "host") != "") {
-			return "", ErrProtocolError
-		}
+		*pos = uint8(i + 1)
 	}
-	if !validToken(method) {
-		return "", ErrProtocolError
-	}
+	return nil, true
+}
 
-	if method == "CONNECT" {
-		if seen&(pseudoScheme|pseudoPath|pseudoProtocol) != 0 || !validAuthority(headers, headerValue(headers, ":authority"), "", true) {
-			return "", ErrProtocolError
-		}
-		return method, nil
+func (r *requestTarget) value(pos uint8) string {
+	if pos == 0 {
+		return ""
 	}
+	return r.fields[pos-1].Value
+}
 
-	required := pseudoMethod | pseudoScheme | pseudoPath
-	if seen&required != required {
-		return "", ErrProtocolError
+func validRequestField(h Header) bool {
+	return validHTTP2FieldName(h.Name) && h.Name[0] != ':' && validHTTP2FieldValue(h.Value) &&
+		!invalidConnectionSpecificField(h.Name, h.Value, true)
+}
+
+func (r *requestTarget) valid(hosts []Header, role Role, enabled bool) bool {
+	method := r.value(r.method)
+	authority := r.value(r.authority)
+	path := r.value(r.path)
+	switch {
+	case r.protocol != 0:
+		if !enabled || method != "CONNECT" || !validToken(r.value(r.protocol)) || authority == "" || path == "" {
+			return false
+		}
+	case method == "CONNECT":
+		return r.scheme == 0 && r.path == 0 && validAuthority(hosts, authority, "", true)
+	default:
+		if r.path == 0 || !validToken(method) {
+			return false
+		}
+		if role == ClientRole && r.authority != 0 && authority == "" {
+			return false
+		}
+		// An explicitly empty :authority still rules out Host fallback.
+		if role == ServerRole && r.authority == 0 && len(hosts) != 0 {
+			authority = hosts[0].Value
+		}
 	}
-	return method, validateTarget(headers, role)
+	return validDestination(method, r.value(r.scheme), path, authority, hosts)
 }
 
 // Each Host field must agree with the request destination. Ordinary CONNECT
@@ -226,9 +218,9 @@ func validURIHost(host string) bool {
 				return false
 			}
 		}
-		return validURIHostName(address, true)
+		return validURIBytes(address, uriFuture)
 	}
-	return validURIHostName(host, false)
+	return validURIBytes(host, uriName)
 }
 
 // Both hosts have already passed the URI host grammar.
@@ -277,18 +269,34 @@ func unreserved(b byte) bool {
 		strings.IndexByte("-._~", b) >= 0
 }
 
-// RFC 3986 permits percent-encoding in reg-name and colons in IPvFuture.
-func validURIHostName(name string, ipvFuture bool) bool {
-	for i := 0; i < len(name); i++ {
-		b := name[i]
-		if unreserved(b) || strings.IndexByte("!$&'()*+,;=", b) >= 0 || ipvFuture && b == ':' {
+const (
+	uriName byte = 1 << iota
+	uriFuture
+	uriTarget
+)
+
+// RFC 3986 reg-name, IPvFuture address and path/query share unreserved
+// bytes and sub-delimiters. Only the latter two allow a literal colon.
+var uriByte = func() (allowed [256]byte) {
+	for i := range allowed {
+		if b := byte(i); unreserved(b) || strings.IndexByte("!$&'()*+,;=", b) >= 0 {
+			allowed[i] = uriName | uriFuture | uriTarget
+		}
+	}
+	allowed[':'] = uriFuture | uriTarget
+	allowed['@'], allowed['/'], allowed['?'] = uriTarget, uriTarget, uriTarget
+	return allowed
+}()
+
+func validURIBytes(s string, part byte) bool {
+	for i := 0; i < len(s); i++ {
+		if uriByte[s[i]]&part != 0 {
 			continue
 		}
-		if !ipvFuture && b == '%' && i+2 < len(name) && hexDigit(name[i+1]) && hexDigit(name[i+2]) {
-			i += 2
-			continue
+		if s[i] != '%' || part == uriFuture || len(s)-i < 3 || !hexDigit(s[i+1]) || !hexDigit(s[i+2]) {
+			return false
 		}
-		return false
+		i += 2
 	}
 	return true
 }
@@ -362,10 +370,18 @@ func boundedDecimal(s string, limit int) int {
 	return n
 }
 
-func validateTarget(headers []Header, role Role) error {
-	scheme, path := headerValue(headers, ":scheme"), headerValue(headers, ":path")
+// The first '?' starts the query. Further question marks and slashes are
+// legal there, so one scan covers both parts (RFC 3986 §§3.3–3.4).
+func validHTTPPath(method, path string) bool {
+	if path == "" || path[0] != '/' {
+		return path == "*" && method == "OPTIONS"
+	}
+	return validURIBytes(path[1:], uriTarget)
+}
+
+func validDestination(method, scheme, path, authority string, hosts []Header) bool {
 	if scheme == "" {
-		return ErrProtocolError
+		return false
 	}
 	for i := range len(scheme) {
 		b := scheme[i]
@@ -375,34 +391,29 @@ func validateTarget(headers []Header, role Role) error {
 		if i > 0 && (b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.') {
 			continue
 		}
-		return ErrProtocolError
-	}
-	authority := headerValue(headers, ":authority")
-	if authority == "" {
-		authority = headerValue(headers, "host")
-		if role == ClientRole && authority != "" {
-			return ErrProtocolError
-		}
+		return false
 	}
 	secure := strings.EqualFold(scheme, "https")
 	if secure || strings.EqualFold(scheme, "http") {
-		if path == "" || path[0] != '/' && !(path == "*" && headerValue(headers, ":method") == "OPTIONS") {
-			return ErrProtocolError
-		}
-		if strings.ContainsAny(path, " #\t\r\n") {
-			return ErrProtocolError
+		if !validHTTPPath(method, path) {
+			return false
 		}
 		port := "80"
 		if secure {
 			port = "443"
 		}
-		if !validAuthority(headers, authority, port, false) {
-			return ErrProtocolError
-		}
-		return nil
+		return validAuthority(hosts, authority, port, false)
 	}
-	// Other schemes can be authority-free. Validate a supplied authority
-	// independently; validAuthority also compares every Host occurrence.
+	// Other schemes can be authority-free. A later Host cannot supply a
+	// destination if the first was empty.
+	if authority == "" {
+		for _, h := range hosts {
+			if h.Name == "host" && h.Value != "" {
+				return false
+			}
+		}
+		return true
+	}
 	var port string
 	switch {
 	case strings.EqualFold(scheme, "coap"):
@@ -414,18 +425,7 @@ func validateTarget(headers []Header, role Role) error {
 	case strings.EqualFold(scheme, "wss"):
 		port = "443"
 	}
-	if authority != "" {
-		if !validAuthority(headers, authority, port, false) {
-			return ErrProtocolError
-		}
-	} else {
-		for _, h := range headers {
-			if h.Name == "host" && h.Value != "" {
-				return ErrProtocolError
-			}
-		}
-	}
-	return nil
+	return validAuthority(hosts, authority, port, false)
 }
 
 func validateTrailingHeaders(headers []Header) error {
@@ -477,12 +477,19 @@ func validToken(s string) bool {
 }
 
 func validHTTP2FieldValue(value string) bool {
-	if len(value) != 0 {
-		first := value[0]
-		last := value[len(value)-1]
-		if first == ' ' || first == '\t' || last == ' ' || last == '\t' {
-			return false
-		}
+	if len(value) == 0 {
+		return true
+	}
+	first, last := value[0], value[len(value)-1]
+	if first == ' ' || first == '\t' || last == ' ' || last == '\t' {
+		return false
+	}
+	// A single pass is cheap for short values. For longer values use
+	// the standard library's bulk byte searches.
+	if len(value) >= 16 {
+		return strings.IndexByte(value, 0) < 0 &&
+			strings.IndexByte(value, '\n') < 0 &&
+			strings.IndexByte(value, '\r') < 0
 	}
 	for i := 0; i < len(value); i++ {
 		switch value[i] {
@@ -491,23 +498,6 @@ func validHTTP2FieldValue(value string) bool {
 		}
 	}
 	return true
-}
-
-func pseudoHeaderBit(name string) uint8 {
-	switch name {
-	case ":method":
-		return pseudoMethod
-	case ":protocol":
-		return pseudoProtocol
-	case ":scheme":
-		return pseudoScheme
-	case ":path":
-		return pseudoPath
-	case ":authority":
-		return pseudoAuthority
-	default:
-		return 0
-	}
 }
 
 func invalidConnectionSpecificField(name, value string, requestHeaders bool) bool {

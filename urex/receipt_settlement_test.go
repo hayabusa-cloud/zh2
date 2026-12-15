@@ -8,6 +8,7 @@ package urex_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -19,8 +20,69 @@ import (
 	h2urex "code.hybscloud.com/zh2/urex"
 )
 
+func TestNativeReceiptAfterCleanAbort(t *testing.T) {
+	var stream zh2.StreamRef
+	var stopped bool
+	p := outputPolicy(t, 1, urex.PolicyRule[struct{}]{
+		At: urex.ResumeFrontier,
+		Check: func(urex.PolicyView[struct{}]) bool {
+			if stopped {
+				t.Error("resume check after clean abort")
+			}
+			return !stopped
+		},
+	})
+	var events urex.ServeMux
+	events.OnError(func(_ context.Context, err error) { t.Errorf("transport error: %v", err) })
+	var closes, completions int
+	rt, binding := nativeWith(t, h2urex.Options{
+		Residents: 1, Policy: p, Check: p.Check,
+		Core: zh2.Options{
+			OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+			OnComplete: func(ticket zh2.Ticket) {
+				completions++
+				if r, ok := ticket.Observe(); !ok || !r.Done || !r.Released {
+					t.Fatalf("receipt result %+v, valid=%t", r, ok)
+				}
+				if err := ticket.Return(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			OnClose: func(_ *zh2.Conn, err error) {
+				closes++
+				if err != nil {
+					t.Errorf("close cause: %v", err)
+				}
+			},
+		},
+	}, func(bind urex.Middleware) urex.Handler { return bind(&events) })
+	peer, err := net.DialTimeout("tcp4", listen(t, rt), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerGET(t, rt, peer)
+	poll(t, rt, func() bool { return stream.Valid() && p.Stats().Used.Records == 0 })
+	core := stream.Connection()
+	if _, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	// Stop between owner turns while the binding still owes the write result.
+	poll(t, rt, func() bool { return p.Stats().Used.Receipts == 1 })
+	core.Abort(nil)
+	stopped = true
+	if _, ok := binding.Endpoint(core); !ok || !core.Closed() || completions != 0 {
+		t.Fatal("expected a closed core with an attached endpoint and outstanding receipt")
+	}
+	poll(t, rt, func() bool { return core.Retired() && p.Stats().Residents == 0 })
+	if completions != 1 || closes != 1 || p.Stats().Used != (urex.Resources{}) {
+		t.Fatalf("completions=%d closes=%d resources=%+v", completions, closes, p.Stats().Used)
+	}
+}
+
 func TestNativeFinalPrefixAfterStop(t *testing.T) {
 	custom := errors.New("application declined resume")
+	guard := errors.New("HTTP/2 guard declined the next record")
 	earlier := errors.New("parent already stopped")
 	for _, tc := range []struct {
 		name      string
@@ -32,6 +94,7 @@ func TestNativeFinalPrefixAfterStop(t *testing.T) {
 		{"unobserved send completion", 8192, nil, nil},
 		{"policy refusal", 8192, urex.ErrPolicyGuard, nil},
 		{"custom refusal", 8192, custom, nil},
+		{"HTTP/2 guard after first record", 8192, guard, nil},
 		{"explicit closed refusal", 8192, zh2.ErrClosed, nil},
 		{"earlier parent cause", 8192, custom, earlier},
 	} {
@@ -39,6 +102,7 @@ func TestNativeFinalPrefixAfterStop(t *testing.T) {
 			allow := true
 			p := outputPolicy(t, 1, urex.PolicyRule[struct{}]{At: urex.ResumeFrontier, Check: func(urex.PolicyView[struct{}]) bool { return allow }})
 			var atResume func() error
+			var resumeErr error
 			var stream zh2.StreamRef
 			var body zh2.Ticket
 			var callbacks []zh2.Result
@@ -54,6 +118,12 @@ func TestNativeFinalPrefixAfterStop(t *testing.T) {
 			rt, binding := nativeWith(t, h2urex.Options{
 				Residents: 1, Policy: p, Check: check,
 				Core: zh2.Options{
+					Check: func(e zh2.Event) error {
+						if e.Frontier == zh2.ResumeFrontier {
+							return resumeErr
+						}
+						return nil
+					},
 					OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
 					OnComplete: func(tk zh2.Ticket) {
 						if tk == body {
@@ -139,6 +209,9 @@ func TestNativeFinalPrefixAfterStop(t *testing.T) {
 						core.Abort(tc.prior)
 					}
 					switch tc.denial {
+					case guard:
+						resumeErr = guard
+						return nil
 					case urex.ErrPolicyGuard:
 						allow = false
 						return p.Check(endpoint, urex.ResumeFrontier)

@@ -111,6 +111,31 @@ func TestOpeningAllocations(t *testing.T) {
 		}
 		got = read(target)
 	}
+	checkAllocations(t, check)
+	if got.source != route.Host {
+		t.Fatalf("reused projection %+v", got)
+	}
+}
+
+func TestHandlerAllocations(t *testing.T) {
+	stream, fields := openRequest(t)
+	var calls int
+	serve := func(s zh2.StreamRef, target route.Target, end bool) {
+		if s != stream || end || target.Method() != "GET" || &target.Fields()[0] != &fields[0] {
+			panic("changed request")
+		}
+		calls++
+	}
+	h := route.Apply(serve, healthSite).Wrap(nil)
+	checkAllocations(t, func() { h(stream, fields, false) })
+	if calls == 0 {
+		t.Fatal("missing handler call")
+	}
+	route.Apply(serve).Wrap(nil)(stream, nil, true) // Empty trailers, no observer.
+}
+
+func checkAllocations(t *testing.T, check func()) {
+	t.Helper()
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	var before, after runtime.MemStats
@@ -118,10 +143,10 @@ func TestOpeningAllocations(t *testing.T) {
 	check()
 	runtime.ReadMemStats(&after)
 	if n := after.Mallocs - before.Mallocs; n != 0 {
-		t.Fatalf("first projection allocated %d times", n)
+		t.Fatalf("first call allocated %d times", n)
 	}
-	if n := testing.AllocsPerRun(1000, check); n != 0 || got.source != route.Host {
-		t.Fatalf("reused projection %+v allocated %v times", got, n)
+	if n := testing.AllocsPerRun(1000, check); n != 0 {
+		t.Fatalf("repeated call allocated %v times", n)
 	}
 }
 

@@ -12,6 +12,28 @@ import (
 
 // --- HPACK Encoder/Decoder round-trip ---
 
+func TestHpackRejectsInvalidRepresentationsBeforeEmission(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block []byte
+		want  error
+	}{
+		{"incremental index", []byte{0x7f}, zh2.ErrHpackTruncated},
+		{"without indexing", []byte{0x0f}, zh2.ErrHpackTruncated},
+		{"never indexed", []byte{0x1f}, zh2.ErrHpackTruncated},
+		{"table size", []byte{0x3f}, zh2.ErrHpackTruncated},
+		{"above table limit", []byte{0x3f, 2}, zh2.ErrHpackTableSizeLimit},
+		{"invalid value padding", []byte{0x01, 0x81, 0xff}, zh2.ErrHuffmanPadding},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := zh2.NewHpackDecoder(32, func(h zh2.Header) { t.Fatalf("unexpected field %+v", h) })
+			if err := d.Decode(tc.block); err != tc.want {
+				t.Fatalf("Decode(%x) = %v, want %v", tc.block, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestHpackRoundTrip(t *testing.T) {
 	headers := []zh2.Header{
 		{":method", "GET"},

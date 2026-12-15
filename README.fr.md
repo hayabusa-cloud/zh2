@@ -92,6 +92,8 @@ server := zh2.Options{
 
 Chaque écriture acceptée reçoit un ticket. `OnComplete` le rend quand l’écriture locale est terminée. Une réponse complète à `GET /healthz` utilise deux tickets, un pour les en-têtes et un pour le corps. Si une écriture ne peut pas être mise en file d’attente, le service réinitialise le flux concerné.
 
+Pour vérifier le site avant de choisir un chemin, [entourez le gestionnaire de requêtes](docs/native.md#routing-a-server-request) avec `route.Apply`. Le middleware intervient une seule fois, à la réception des en-têtes initiaux. Les données et les champs de fin de message parviennent toujours aux fonctions de rappel du flux.
+
 Pour lancer le service, importez `code.hybscloud.com/zh2` et `code.hybscloud.com/urex` sous leurs noms de paquet et `code.hybscloud.com/zh2/urex` sous l’alias `h2urex`.
 
 ```go
@@ -120,7 +122,7 @@ La réponse affiche `HTTP/2 200` et une ligne contenant `ok`. Remplacez `-i` par
 
 ### Vérifier le serveur depuis un client urex
 
-Un client urex peut à son tour envoyer `HEAD /healthz`. Affectez l’adresse du serveur à `addr`, par exemple `127.0.0.1:8080`, et importez `context` et `strconv`. Ce client utilise une seule connexion. `OnReady` soumet la requête à la réception de la première trame SETTINGS du serveur. `OnHeaders` reçoit la réponse. Un `103 Early Hints` laisse la vérification en attente.
+Un client urex peut tester le même serveur avec `HEAD /healthz`. Affectez l’adresse du serveur à `addr`, par exemple `127.0.0.1:8080`, et importez `context` et `strconv`. La sonde ouvre une seule connexion. `OnReady` soumet la requête à la réception de la première trame SETTINGS du serveur. `OnHeaders` ignore `103 Early Hints` et conserve le statut final. La réponse peut se terminer à cet instant ou plus tard, même par une trame DATA vide.
 
 ```go
 request := []zh2.Header{
@@ -132,13 +134,15 @@ request := []zh2.Header{
 var (
 	status     int
 	requestErr error
-	ended      bool
+	complete   bool
+	stopped    bool
 )
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
 		_, _, requestErr = c.Request(request, true)
 	},
-	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, _ bool) {
+	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+		complete = end
 		for _, field := range fields {
 			if field.Name != ":status" {
 				continue
@@ -149,8 +153,9 @@ client := zh2.Options{
 			return
 		}
 	},
-	OnReset: func(zh2.StreamRef, uint32) { ended = true },
-	OnClose: func(*zh2.Conn, error) { ended = true },
+	OnData:  func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
+	OnReset: func(zh2.StreamRef, uint32) { stopped = true },
+	OnClose: func(*zh2.Conn, error) { stopped = true },
 	OnComplete: func(t zh2.Ticket) {
 		result, _ := t.Observe()
 		requestErr = result.Err
@@ -174,7 +179,7 @@ handler := binding.Middleware()(&events)
 
 Passez `handler` et les options configurées à `urex.NewRuntime`. Après le démarrage avec `Start`, vérifiez l’erreur renvoyée par `runtime.Connect("tcp4", addr)` et appelez `Poll` depuis la même goroutine. Fixez une échéance, espacez les appels lorsque `Poll` renvoie `iox.ErrWouldBlock` et signalez toute erreur qui empêche de poursuivre.
 
-Lisez `status` en premier, même après une réinitialisation du flux ou une fermeture de la connexion. Le résultat attendu est `200` pour `/healthz` et `204` pour `/ping`. Tant que `status` vaut zéro, arrêtez la sonde en cas d’erreur de transport (`transportErr`), d’échec définitif de la requête (`requestErr`), de réinitialisation du flux ou de fermeture de la connexion (`ended`).
+Vérifiez d’abord `complete`. Si sa valeur est `true`, lisez `status` même si le flux a été réinitialisé ou la connexion fermée entre-temps. Le statut attendu est `200` pour `/healthz` et `204` pour `/ping`. Tant que la réponse est incomplète, arrêtez la sonde en cas d’erreur de transport (`transportErr`), d’échec définitif de la requête (`requestErr`), de réinitialisation du flux ou de fermeture de la connexion (`stopped`).
 
 Pour réessayer après un refus avec `iox.ErrWouldBlock` sur une connexion encore ouverte, conservez dans `OnReady` le point de terminaison renvoyé par `binding.Endpoint(c)`. Dès qu’une place se libère, appelez `binding.Request` sur ce point de terminaison. Si plusieurs requêtes partagent la connexion, conservez un résultat par `StreamRef`. [Deux requêtes sur une connexion](docs/native.md#waiting-for-a-response)
 
@@ -188,7 +193,7 @@ La liaison sérialise les appels au cœur sur une même goroutine. En cas de suc
 | Fournir des octets et signaler la fin de l’entrée | `Input`, `InputEnd` |
 | Ouvrir une requête, envoyer une réponse ou réinitialiser un flux | `Conn.Request`, `StreamRef.SendHeaders`, `SendData`, `Reset` |
 | Lire le résultat d’une écriture locale et libérer sa place | `Ticket.Observe`, `Ticket.Return` |
-| Soumettre la sortie au transport et signaler sa progression | `NextOutput`, `Output.Ready`, `Accept`, `Advance`, `Discard` |
+| Soumettre la sortie au transport et signaler sa progression | `NextOutput`, `Output.Ready`, `Accept`, `AcceptAfterInput`, `Advance`, `Discard` |
 | Conserver des données au-delà du rappel et les rendre | `DataChunk.Retain`, `DataLoan.Return` |
 | Drainer, interrompre ou réutiliser une connexion | `Drain`, `Tick`, `Abort`, `Retired`, `Reuse` |
 | Vérifier un flux à l’admission, à la livraison et à la reprise de la sortie | `Options.Check` |
@@ -197,11 +202,11 @@ Le paquet racine fournit aussi des fonctions pour les trames, leurs charges util
 
 ## Entrée, sortie et conservation des données
 
-`Input(p, quantum)` renvoie le nombre d’octets consommés. Sur `iox.ErrMore`, présentez `p[n:]` au tour suivant. Sur `iox.ErrWouldBlock`, attendez d’autres octets. Si les données fournies s’arrêtent exactement à la fin d’une trame HEADERS, `Input` peut renvoyer `nil` alors que la suite du bloc d’en-têtes attend encore une trame CONTINUATION.
+`Input(p, quantum)` renvoie le nombre d’octets consommés. Si un rappel peut interrompre la connexion, vérifiez d’abord `Conn.Closed()`. Arrêtez l’analyse dès que la connexion est fermée. Sur `iox.ErrMore`, présentez `p[n:]` au tour suivant. Sur `iox.ErrWouldBlock`, attendez d’autres octets. Si les données fournies s’arrêtent exactement à la fin d’une trame HEADERS, `Input` peut renvoyer `nil` alors que la suite du bloc d’en-têtes attend encore une trame CONTINUATION.
 
 Les en-têtes et les octets DATA sont empruntés pour la durée du rappel. Copiez les en-têtes dont vous aurez besoin ensuite. `DataChunk.Retain` copie les données dans un espace distinct et laisse l’entrée du transport disponible pour les trames de contrôle. Appelez `DataLoan.Return` une fois pour rendre ces données, y compris après une réinitialisation ou une fermeture.
 
-Pour piloter directement la sortie, vérifiez `Output.Ready` juste avant de soumettre les octets. Appelez `Accept` quand le transport les accepte et `Advance(n, err)` après leur libération. Si de nouveaux paramètres SETTINGS bloquent une trame DATA avant sa soumission, `Discard` libère la sortie pour les trames de contrôle tout en gardant la commande DATA en attente. [Contrat d’exécution du cœur](docs/core.md)
+Pour piloter directement la sortie, vérifiez `Output.Ready` juste avant l’envoi. Quand le transport accepte les octets, appelez `Accept`. Si la file d’entrée contient déjà des données du pair, utilisez `AcceptAfterInput(pending)` avec le nombre d’octets restant à lire. Appelez `Advance(n, err)` quand le transport libère les octets envoyés. Si de nouveaux paramètres SETTINGS bloquent une trame DATA avant sa soumission, `Discard` libère la sortie pour les trames de contrôle tout en gardant la commande DATA en attente. [Contrat d’exécution du cœur](docs/core.md)
 
 ## CONNECT et arrêt
 

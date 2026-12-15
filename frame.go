@@ -23,11 +23,9 @@ func (f *Frame) HasFlag(flag uint8) bool {
 	return f.Flags&flag != 0
 }
 
-func framePayloadLen(buf []byte) (int, error) {
-	if len(buf) < frameHeaderSize {
-		return 0, iox.ErrWouldBlock
-	}
-	return int(buf[0])<<16 | int(buf[1])<<8 | int(buf[2]), nil
+// framePayloadLen reads the 24-bit length from a complete frame header.
+func framePayloadLen(buf []byte) int {
+	return int(buf[0])<<16 | int(buf[1])<<8 | int(buf[2])
 }
 
 // ParseFrame parses an HTTP/2 frame from buf.
@@ -36,38 +34,36 @@ func framePayloadLen(buf []byte) (int, error) {
 // If the buffer is incomplete, returns (Frame{}, 0, [iox.ErrWouldBlock])
 // following the iox non-blocking algebra.
 func ParseFrame(buf []byte) (Frame, int, error) {
-	payloadLen, err := framePayloadLen(buf)
-	if err != nil {
-		return Frame{}, 0, err
+	if len(buf) < frameHeaderSize {
+		return Frame{}, 0, iox.ErrWouldBlock
 	}
-
-	frameType := buf[3]
-	flags := buf[4]
-	streamID := binary.BigEndian.Uint32(buf[5:9]) & 0x7FFFFFFF
-
-	total := frameHeaderSize + payloadLen
+	total := frameHeaderSize + framePayloadLen(buf)
 	if len(buf) < total {
 		return Frame{}, 0, iox.ErrWouldBlock
 	}
+	return decodeFrame(buf[:total]), total, nil
+}
 
-	payload := buf[frameHeaderSize:total:total]
-
+// decodeFrame takes exactly one complete frame.
+func decodeFrame(buf []byte) Frame {
 	return Frame{
-		Type:     frameType,
-		Flags:    flags,
-		StreamID: streamID,
-		Payload:  payload,
-	}, total, nil
+		Type:     buf[3],
+		Flags:    buf[4],
+		StreamID: binary.BigEndian.Uint32(buf[5:9]) & 0x7FFFFFFF,
+		Payload:  buf[frameHeaderSize:len(buf):len(buf)],
+	}
 }
 
 // EncodeFrame writes an HTTP/2 frame to dst and returns the number of bytes
 // written. The destination must have at least FrameSize(len(payload)) bytes
 // and may overlap payload.
 func EncodeFrame(dst []byte, frameType, flags uint8, streamID uint32, payload []byte) int {
-	plen := len(payload)
 	// Move the payload before the header can overwrite any of its source bytes.
 	copy(dst[frameHeaderSize:], payload)
+	return encodeFrameHeader(dst, frameType, flags, streamID, len(payload))
+}
 
+func encodeFrameHeader(dst []byte, frameType, flags uint8, streamID uint32, plen int) int {
 	// 3-byte length
 	dst[0] = byte(plen >> 16)
 	dst[1] = byte(plen >> 8)

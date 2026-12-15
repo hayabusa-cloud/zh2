@@ -7,6 +7,7 @@ package zh2_test
 import (
 	"io"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zh2"
@@ -140,9 +141,71 @@ func TestOutputEndWithdrawsUnopenedRequests(t *testing.T) {
 	}
 }
 
+func TestOutputEndBeforeStart(t *testing.T) {
+	c, err := zh2.NewConn(zh2.ClientRole, zh2.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.OutputEnd()
+	if err := c.Start(); err != zh2.ErrClosed || !c.Retired() {
+		t.Fatalf("start after transport ended: err=%v retired=%t", err, c.Retired())
+	}
+}
+
+func TestPeerErrorAfterOutputEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frame []byte
+		want  error
+	}{
+		{"connection error", wire(zh2.FramePing, 0, 1, []byte("12345678")), zh2.ErrProtocolError},
+		{"short PRIORITY", wire(zh2.FramePriority, 0, 1, nil), zh2.ErrClosed},
+		{"DATA after END_STREAM", wire(zh2.FrameData, 0, 1, []byte("x")), zh2.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := rawServer(t, zh2.Options{})
+			if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)); err != nil {
+				t.Fatal(err)
+			}
+			c.OutputEnd()
+			if err := input(t, c, tc.frame); err != tc.want || c.Err() != tc.want || !c.Retired() {
+				t.Fatalf("input=%v cause=%v retired=%t", err, c.Err(), c.Retired())
+			}
+		})
+	}
+}
+
+func TestOutputEndDuringStreamCredit(t *testing.T) {
+	c := rawServer(t, zh2.Options{})
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	if err := input(t, c, wire(zh2.FrameData, 0, 1, []byte("a"))); err != nil {
+		t.Fatal(err)
+	}
+	conn := borrowScheduledFrame(t, c, zh2.FrameWindowUpdate, 0, 1)
+	if err := conn.Advance(len(conn.Bytes()), nil); err != nil {
+		t.Fatal(err)
+	}
+	stream := borrowScheduledFrame(t, c, zh2.FrameWindowUpdate, 1, 1)
+	if err := stream.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	c.OutputEnd()
+	if err := stream.Advance(1, nil); err != zh2.ErrClosed || c.Closed() {
+		t.Fatalf("incomplete credit: err=%v closed=%t", err, c.Closed())
+	}
+	if err := c.Drain(time.Time{}); err != zh2.ErrClosed {
+		t.Fatal(err)
+	}
+	if err := input(t, c, wire(zh2.FrameData, zh2.FlagEndStream, 1, nil)); err != nil {
+		t.Fatalf("peer input after output end: %v", err)
+	}
+}
+
 func TestOutputEndWithRequiredReply(t *testing.T) {
 	ping := wire(zh2.FramePing, 0, 0, []byte("12345678"))
-	for _, when := range []string{"before ping", "queued ACK", "borrowed ACK", "accepted ACK"} {
+	for _, when := range []string{"before ping", "queued ACK", "borrowed ACK", "partial ACK", "accepted ACK"} {
 		t.Run(when, func(t *testing.T) {
 			c := rawServer(t, zh2.Options{})
 			if when == "before ping" {
@@ -162,13 +225,17 @@ func TestOutputEndWithRequiredReply(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if when == "accepted ACK" {
+				if when == "accepted ACK" || when == "partial ACK" {
 					if err := ack.Accept(); err != nil {
 						t.Fatal(err)
 					}
 				}
 				c.OutputEnd()
 				switch when {
+				case "partial ACK":
+					if err := ack.Advance(1, nil); err != zh2.ErrClosed {
+						t.Fatalf("short ACK: %v", err)
+					}
 				case "accepted ACK":
 					if err := ack.Advance(len(ack.Bytes()), nil); err != nil || c.Closed() {
 						t.Fatalf("confirmed ACK: err=%v closed=%t", err, c.Closed())

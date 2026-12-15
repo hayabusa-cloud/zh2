@@ -53,7 +53,7 @@ jobs:
           fi
           if [[ "$COVERAGE" == true ]]; then
             mkdir "$bundle/coverage"
-            go test -mod=readonly -covermode=atomic -coverpkg=./... -c -o "$bundle/coverage/" . ./route ./urex
+            go test -mod=readonly -covermode=atomic -coverpkg=./... -c -o "$bundle/coverage/" ./...
           fi
           go version > "$bundle/compiler.txt"
           echo "$GITHUB_SHA" >> "$bundle/compiler.txt"
@@ -116,17 +116,19 @@ jobs:
           for mode in normal race; do
             test -x "$mode/zh2.test"
             test -x "$mode/route.test"
+            test -x "$mode/slots.test"
             test -x "$mode/urex.test"
             for binary in "$mode"/*.test; do
               run_suite "$binary" "$REPORT/$mode-$(basename "$binary" .test).log"
             done
           done
           if [[ "$COVERAGE" == true ]]; then
-            for package in zh2 route urex; do
+            for package in zh2 route slots urex; do
               run_suite "coverage/$package.test" "$REPORT/coverage-$package.log" "-test.coverprofile=$REPORT/$package.out"
             done
             grep -Eq '^code\.hybscloud\.com/zh2/[^/]+\.go:' "$REPORT/zh2.out"
             grep -Eq '^code\.hybscloud\.com/zh2/route/[^/]+\.go:' "$REPORT/route.out"
+            grep -Eq '^code\.hybscloud\.com/zh2/internal/slots/[^/]+\.go:' "$REPORT/slots.out"
             grep -Eq '^code\.hybscloud\.com/zh2/urex/[^/]+\.go:' "$REPORT/urex.out"
           fi
       - name: Measure HTTP/2 exchange, routing, frame encoding and native service
@@ -139,8 +141,8 @@ jobs:
           echo "GOMAXPROCS=$GOMAXPROCS" >> "$REPORT/environment.txt"
           flags=(-test.run '^$' -test.cpu=1 -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s)
           normal/zh2.test "${flags[@]}" -test.bench '^(BenchmarkCoreExchange|BenchmarkFrameEncodeDirect)$' | tee "$REPORT/core.txt"
-          normal/route.test "${flags[@]}" -test.bench '^BenchmarkOpening$' | tee "$REPORT/route.txt"
-          normal/urex.test "${flags[@]}" -test.bench '^BenchmarkNativeResidentWake$' | tee "$REPORT/native.txt"
+          normal/route.test "${flags[@]}" -test.bench '^BenchmarkOpening(Handlers)?$' | tee "$REPORT/route.txt"
+          normal/urex.test "${flags[@]}" -test.bench '^BenchmarkNative(ResidentWake|Endpoint|Lookup)$' | tee "$REPORT/native.txt"
 
           summary="$REPORT/summary.md"
           echo 'Mean of ten samples per workload. The artifact includes every sample and the build and host details.' > "$summary"
@@ -148,11 +150,27 @@ jobs:
           cases=(
             BenchmarkCoreExchange BenchmarkFrameEncodeDirect/{codec,direct}
             BenchmarkOpening/{hit,miss,host}/{direct,opening}
+            BenchmarkOpeningHandlers/{direct,wrapped}
             BenchmarkNativeResidentWake/residents=1/peak=0/live=0
             BenchmarkNativeResidentWake/residents=1/peak=1/live=1
             BenchmarkNativeResidentWake/residents=256/peak=0/live=0
             BenchmarkNativeResidentWake/residents=256/peak=16/live=1
             BenchmarkNativeResidentWake/residents=16/peak=16/live=16
+            BenchmarkNativeResidentWake/residents=256/peak=96/live=1/last
+            BenchmarkNativeResidentWake/residents=256/peak=96/live=96
+            BenchmarkNativeResidentWake/residents=256/peak=96/live=2/ends
+            BenchmarkNativeResidentWake/residents=512/peak=512/live=2/ends
+            BenchmarkNativeEndpoint/residents=1/peak=1/live=1
+            BenchmarkNativeEndpoint/residents=16/peak=16/live=16
+            BenchmarkNativeEndpoint/residents=256/peak=96/live=96
+            BenchmarkNativeEndpoint/residents=256/peak=96/live=2/ends
+            BenchmarkNativeEndpoint/residents=512/peak=512/live=2/ends
+            BenchmarkNativeLookup/residents=1/peak=1/live=1
+            BenchmarkNativeLookup/residents=16/peak=16/live=16
+            BenchmarkNativeLookup/residents=16/peak=16/live=16/rotate
+            BenchmarkNativeLookup/residents=256/peak=96/live=96
+            BenchmarkNativeLookup/residents=256/peak=96/live=96/rotate
+            BenchmarkNativeLookup/residents=256/peak=96/live=1/last
           )
           for bench in "${cases[@]}"; do
             awk -v bench="$bench" '

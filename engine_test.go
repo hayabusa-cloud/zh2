@@ -116,6 +116,37 @@ func TestCoreClientServerFragmented(t *testing.T) {
 	}
 }
 
+func TestReleasedOutputCannotChangeSuccessor(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{})
+	preface, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preface.Discard(); err != zh2.ErrInvalidTransition {
+		t.Fatalf("discard ready output: %v", err)
+	}
+	if err := preface.Advance(len(preface.Bytes())+1, nil); err != zh2.ErrInvalidTransition {
+		t.Fatalf("overstated prefix: %v", err)
+	}
+	if err := preface.Advance(len(zh2.ClientPreface), nil); err != nil {
+		t.Fatal(err)
+	}
+	settings := borrowScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	before := bytes.Clone(settings.Bytes())
+	if ready, err := preface.Ready(); ready || err != zh2.ErrStale {
+		t.Fatalf("released preface: ready=%t err=%v", ready, err)
+	}
+	if preface.Accept() != zh2.ErrStale || preface.Advance(1, nil) != zh2.ErrStale || preface.Discard() != zh2.ErrStale {
+		t.Fatal("released preface remained usable")
+	}
+	if !bytes.Equal(settings.Bytes(), before) {
+		t.Fatal("stale call changed the next frame")
+	}
+	if err := settings.Advance(len(before), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCoreAtomicAdmissionAndStaleTicket(t *testing.T) {
 	c := core(t, zh2.ClientRole, zh2.Options{Commands: 1, CommandBytes: 4})
 	s, ticket, err := c.Request(requestFields, false)

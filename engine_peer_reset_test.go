@@ -127,7 +127,7 @@ func testResetFieldBlockAdmission(t *testing.T, local bool) {
 				if err := ticket.Return(); err != nil {
 					t.Fatal(err)
 				}
-				if local {
+				if local && cut == "private" {
 					out, err := server.NextOutput()
 					if err != nil {
 						t.Fatal(err)
@@ -138,6 +138,8 @@ func testResetFieldBlockAdmission(t *testing.T, local bool) {
 						t.Fatalf("expected CANCEL after settling field block: %+v", frame)
 					}
 					transfer(t, server, client, 65536)
+				} else if frames := outputs(t, server); len(frames) != 0 {
+					t.Fatalf("unexpected output after field block: %v", frames)
 				}
 				if _, _, err := client.Request(requestFields, true); err != nil {
 					t.Fatal(err)
@@ -153,6 +155,122 @@ func testResetFieldBlockAdmission(t *testing.T, local bool) {
 				}
 			})
 		}
+	}
+}
+
+func TestClosedStreamBeforeWriteReceipt(t *testing.T) {
+	c, out := finalResponse(t)
+	if err := out.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	// Both END_STREAMs have taken effect. Late frames still affect
+	// connection credit and the compression context used by stream 3.
+	enc := zh2.NewHpackEncoder(4096)
+	tag := zh2.Header{Name: "x-late", Value: "retained"}
+	for _, p := range [][]byte{
+		wire(zh2.FrameData, 0, 1, []byte("late")),
+		wire(zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 1, enc.Encode(nil, []zh2.Header{tag})),
+		wire(zh2.FrameWindowUpdate, 0, 1, make([]byte, 4)),
+	} {
+		if err := input(t, c, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := out.Advance(len(out.Bytes()), nil); err != nil {
+		t.Fatal(err)
+	}
+	fs := outputs(t, c)
+	if len(fs) != 1 || fs[0].Type != zh2.FrameWindowUpdate || fs[0].StreamID != 0 {
+		t.Fatalf("expected only connection credit: %+v", fs)
+	}
+	if n, err := zh2.ParseWindowUpdate(fs[0]); err != nil || n != 4 {
+		t.Fatalf("credit=%d err=%v", n, err)
+	}
+	fields := append([]zh2.Header(nil), requestFields...)
+	block := enc.Encode(nil, append(fields, tag))
+	if err := input(t, c, wire(zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, 3, block)); err != nil {
+		t.Fatal(err)
+	}
+	if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameHeaders || fs[0].StreamID != 3 {
+		t.Fatalf("sibling response: %+v", fs)
+	}
+}
+
+func TestPeerEndCrossesPreparedReset(t *testing.T) {
+	for _, reason := range []string{"local", "admitted", "protocol", "local-then-protocol"} {
+		t.Run(reason, func(t *testing.T) {
+			resets, wakes := 0, 0
+			c := core(t, zh2.ClientRole, zh2.Options{
+				OnComplete: returning(t),
+				OnReset:    func(zh2.StreamRef, uint32) { resets++ },
+				Wake:       func() { wakes++ },
+			})
+			peerLimit(t, c, 1)
+			s, _, err := c.Request(requestFields, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs(t, c)
+			feed := func(p []byte) {
+				t.Helper()
+				if err := input(t, c, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Use the same code for a voluntary reset and a required reply.
+			badPriority := wire(zh2.FramePriority, 0, 1, []byte{0})
+			if reason == "protocol" {
+				feed(badPriority)
+			} else if err := s.Reset(zh2.ErrCodeFrameSizeError); err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := bytes.Clone(out.Bytes())
+			if reason == "admitted" {
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			} else if reason == "local-then-protocol" {
+				feed(badPriority)
+			}
+			feed(wire(zh2.FrameHeaders, zh2.FlagEndStream, 1, nil))
+			if ok, err := out.Ready(); err != nil || !ok {
+				t.Fatalf("unfinished field block: %v, %v", ok, err)
+			}
+			wakes = 0
+			feed(wire(zh2.FrameContinuation, zh2.FlagEndHeaders, 1, []byte{0x88}))
+			if !bytes.Equal(before, out.Bytes()) || resets != 1 || !s.Valid() {
+				t.Fatalf("borrow or reset changed: resets=%d, valid=%t", resets, s.Valid())
+			}
+			ready, err := out.Ready()
+			if reason == "local" {
+				if ready || err != zh2.ErrStreamReset || out.Accept() != zh2.ErrStreamReset || wakes == 0 {
+					t.Fatalf("withdrawal: ready=%t err=%v wakes=%d", ready, err, wakes)
+				}
+				if _, _, err := c.Request(requestFields, true); err != nil {
+					t.Fatal("sibling while reset bytes are held", err)
+				}
+				if err := out.Discard(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if !ready || err != nil {
+					t.Fatalf("required reset: ready=%t err=%v", ready, err)
+				}
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+				if err := out.Advance(len(before), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if s.Valid() {
+				t.Fatal("released reset retained stream")
+			}
+		})
 	}
 }
 
@@ -336,20 +454,88 @@ func TestPeerResetWhileRefusalIsQueued(t *testing.T) {
 	}
 }
 
-func TestPeerResetAfterStreamSlotAppears(t *testing.T) {
-	c := rawServer(t, zh2.Options{Streams: 1})
-	// A PRIORITY frame can refer to an idle stream. A size error queues a
-	// stream reset by ID before HEADERS creates the corresponding stream.
-	for _, p := range [][]byte{
-		wire(zh2.FramePriority, 0, 1, nil),
-		fieldsWire(1, zh2.FlagEndHeaders, requestFields),
-		wire(zh2.FrameRSTStream, 0, 1, []byte{0, 0, 0, 8}),
-	} {
-		if err := input(t, c, p); err != nil {
+func TestPriorityOnIdleStream(t *testing.T) {
+	c := rawServer(t, zh2.Options{
+		OnHeaders: func(zh2.StreamRef, []zh2.Header, bool) { t.Fatal("opened a stream after a connection error") },
+	})
+	if err := input(t, c, wire(zh2.FramePriority, 0, 1, make([]byte, 5))); err != nil {
+		t.Fatal(err)
+	}
+	if fs := outputs(t, c); len(fs) != 0 {
+		t.Fatalf("output for valid PRIORITY: %+v", fs)
+	}
+	p := wire(zh2.FramePriority, 0, 1, nil)
+	batch := append(p, fieldsWire(1, zh2.FlagEndHeaders, requestFields)...)
+	if n, err := c.Input(batch, 2); n != len(p) || err != zh2.ErrInvalidPriorityLen || !c.Draining() {
+		t.Fatalf("consumed=%d err=%v draining=%t", n, err, c.Draining())
+	}
+	checkPriorityGoAway(t, c, 0)
+}
+
+func finalResponse(t *testing.T) (*zh2.Conn, zh2.Output) {
+	t.Helper()
+	opts := zh2.Options{OnComplete: returning(t)}
+	opts.OnHeaders = func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+		if _, err := s.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if fs := outputs(t, c); len(fs) != 0 {
-		t.Fatalf("output after peer reset: %+v", fs)
+	c := rawServer(t, opts)
+	if err := input(t, c, fieldsWire(1, zh2.FlagEndHeaders|zh2.FlagEndStream, requestFields)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, out
+}
+
+func TestPriorityAcrossResponseEnd(t *testing.T) {
+	for _, phase := range []string{"private", "accepted", "released"} {
+		t.Run(phase, func(t *testing.T) {
+			c, out := finalResponse(t)
+			if phase != "private" {
+				if err := out.Accept(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if phase == "released" {
+				if err := out.Advance(len(out.Bytes()), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := input(t, c, wire(zh2.FramePriority, 0, 1, nil))
+			if phase == "private" {
+				fs := outputs(t, c)
+				if err != nil || len(fs) != 1 || fs[0].Type != zh2.FrameRSTStream || fs[0].StreamID != 1 {
+					t.Fatalf("expected stream reset, err=%v frames=%+v", err, fs)
+				}
+				if code, err := zh2.ParseRSTStream(fs[0]); err != nil || code != zh2.ErrCodeFrameSizeError {
+					t.Fatalf("reset code=%d err=%v", code, err)
+				}
+				return
+			}
+			if err != zh2.ErrInvalidPriorityLen {
+				t.Fatalf("PRIORITY after response end: %v", err)
+			}
+			if phase == "accepted" {
+				if err := out.Advance(len(out.Bytes()), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkPriorityGoAway(t, c, 1)
+		})
+	}
+}
+
+func checkPriorityGoAway(t *testing.T, c *zh2.Conn, wantLast uint32) {
+	t.Helper()
+	fs := outputs(t, c)
+	if len(fs) != 1 || fs[0].Type != zh2.FrameGoAway {
+		t.Fatalf("expected only GOAWAY: %+v", fs)
+	}
+	if last, code, _, err := zh2.ParseGoAway(fs[0]); err != nil || last != wantLast || code != zh2.ErrCodeFrameSizeError {
+		t.Fatalf("GOAWAY last=%d code=%d err=%v", last, code, err)
 	}
 }

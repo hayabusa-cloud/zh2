@@ -6,6 +6,7 @@ package zh2_test
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,6 +23,10 @@ func TestRequestAuthorityByRole(t *testing.T) {
 		{"known authority", "http", []zh2.Header{{Name: ":authority", Value: "example.test"}}, true, true},
 		{"conflicting second host", "http", []zh2.Header{{Name: ":authority", Value: "example.test"}, {Name: "host", Value: "EXAMPLE.TEST:80"}, {Name: "host", Value: "other.test"}}, false, false},
 		{"empty pseudo with host", "http", []zh2.Header{{Name: ":authority"}, {Name: "host", Value: "example.test"}}, false, false},
+		{"empty scheme", "", nil, false, false},
+		{"invalid scheme prefix", "3http", nil, false, false},
+		{"invalid scheme suffix", "x_bad", nil, false, false},
+		{"extension scheme", "x+v2.test-1", nil, true, true},
 		{"scheme without authority", "urn", nil, true, true},
 		{"empty pseudo without authority", "urn", []zh2.Header{{Name: ":authority"}}, false, true},
 		{"empty Host without authority", "urn", []zh2.Header{{Name: "host"}}, true, true},
@@ -111,6 +116,139 @@ func TestOrdinaryConnectDestination(t *testing.T) {
 	}
 }
 
+func TestDisabledConnectRefusalOrder(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{})
+	method := zh2.Header{Name: ":method", Value: "CONNECT"}
+	protocol := zh2.Header{Name: ":protocol", Value: "chat"}
+	malformed := [][]zh2.Header{
+		{{Name: ":status", Value: "200"}, method, protocol},
+		{method, {Name: "x-test", Value: "late"}, protocol},
+		{{Name: ":method", Value: "GET"}, method, protocol},
+		{method, {Name: ":protocol"}, protocol},
+	}
+	for _, fields := range malformed {
+		if _, _, err := c.Request(fields, false); err != zh2.ErrConnectNotEnabled {
+			t.Fatalf("disabled %v returned %v", fields, err)
+		}
+	}
+	settings := zh2.EncodeSettings([]zh2.Setting{{ID: zh2.SettingsEnableConnectProtocol, Value: 1}})
+	if err := input(t, c, wire(zh2.FrameSettings, 0, 0, settings)); err != nil {
+		t.Fatal(err)
+	}
+	for _, fields := range malformed {
+		if _, _, err := c.Request(fields, false); err != zh2.ErrHeaders {
+			t.Fatalf("enabled %v returned %v", fields, err)
+		}
+	}
+	fields := []zh2.Header{protocol, {Name: ":path", Value: "/chat"}, {Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: "example.test"}, method}
+	s, ticket, err := c.Request(fields, false)
+	if err != nil || s.ID() != 1 {
+		t.Fatalf("first admission on %d returned %v", s.ID(), err)
+	}
+	if err := s.Reset(zh2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	if err := ticket.Return(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRequestHostConflictPreservesCompression(t *testing.T) {
+	var delivered int
+	server := rawServer(t, zh2.Options{
+		OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, end bool) {
+			delivered++
+			if s.ID() != 3 || !end || len(fields) != 7 || fields[3].Value != "example.test" {
+				t.Fatalf("unexpected delivery on %d: %v", s.ID(), fields)
+			}
+		},
+	})
+	encoder := zh2.NewHpackEncoder(4096)
+	fields := []zh2.Header{
+		{Name: ":path", Value: "/items?sort=name"}, {Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
+		{Name: "host", Value: "example.test"}, {Name: "content-length", Value: "0"},
+		{Name: "x-client", Value: "alpha"}, {Name: "host", Value: "other.test"},
+	}
+	send := func(id uint32) {
+		t.Helper()
+		block := encoder.Encode(nil, fields)
+		if err := input(t, server, wire(zh2.FrameHeaders, zh2.FlagEndHeaders|zh2.FlagEndStream, id, block)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(1)
+	frames := outputs(t, server)
+	if delivered != 0 || len(frames) != 1 || frames[0].Type != zh2.FrameRSTStream || frames[0].StreamID != 1 {
+		t.Fatalf("conflicting Host delivered %d times, frames %v", delivered, frames)
+	}
+	if code, err := zh2.ParseRSTStream(frames[0]); err != nil || code != zh2.ErrCodeProtocolError {
+		t.Fatalf("reset code=%v err=%v", code, err)
+	}
+	// The next opening references dynamic entries from the rejected block.
+	fields[6].Value = "EXAMPLE.TEST:443"
+	send(3)
+	if delivered != 1 {
+		t.Fatalf("delivered %d requests", delivered)
+	}
+}
+
+func TestFieldValueBytes(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{})
+	fields := append(slices.Clone(requestFields), zh2.Header{Name: "x-note"})
+	for index, size := range []int{7, 15, 16, 17, 4096} {
+		body := strings.Repeat("a", size-1)
+		for _, value := range []string{" " + body, body + "\t", "\x00" + body, body + "\r", body[:3] + "\n" + body[3:]} {
+			fields[len(fields)-1].Value = value
+			if _, _, err := c.Request(fields, true); err != zh2.ErrHeaders {
+				t.Fatalf("accepted invalid %d-byte field: %v", size, err)
+			}
+		}
+		fields[len(fields)-1].Value = body[:1] + "\t\xff" + body[2:]
+		if s, _, err := c.Request(fields, true); err != nil || s.ID() != uint32(2*index+1) {
+			t.Fatalf("valid %d-byte field: stream=%d err=%v", size, s.ID(), err)
+		}
+	}
+}
+
+func TestContentLengthAdmission(t *testing.T) {
+	client := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
+	fields := append([]zh2.Header(nil), requestFields...)
+	fields = append(fields, zh2.Header{Name: "content-length"})
+	for _, value := range []string{"", "+0", "9223372036854775808"} {
+		fields[len(fields)-1].Value = value
+		if _, _, err := client.Request(fields, false); err != zh2.ErrHeaders {
+			t.Fatalf("request length %q returned %v", value, err)
+		}
+	}
+	fields[len(fields)-1].Value = "0"
+	fields = append(fields, zh2.Header{Name: "content-length", Value: "1"})
+	if _, _, err := client.Request(fields, false); err != zh2.ErrHeaders {
+		t.Fatalf("conflicting request lengths returned %v", err)
+	}
+	fields[len(fields)-1].Value = "00"
+	s, _, err := client.Request(fields, true)
+	if err != nil || s.ID() != 1 {
+		t.Fatalf("request admission on %d returned %v", s.ID(), err)
+	}
+	var received bool
+	server := core(t, zh2.ServerRole, zh2.Options{OnComplete: returning(t), OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) {
+		received = true
+		headers := []zh2.Header{{Name: ":status", Value: "200"}, {Name: "content-length", Value: "0"}, {Name: "content-length", Value: "1"}}
+		if _, err := s.SendHeaders(headers, false); err != zh2.ErrHeaders {
+			t.Fatalf("conflicting response lengths returned %v", err)
+		}
+		headers[2].Value = "00"
+		if _, err := s.SendHeaders(headers, true); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	pump(t, client, server, 65535)
+	if !received {
+		t.Fatal("request with matching lengths was not delivered")
+	}
+}
+
 func TestConnectIPv6LiteralGrammar(t *testing.T) {
 	client := core(t, zh2.ClientRole, zh2.Options{Streams: 1, Commands: 1, Loans: 1, OnComplete: returning(t)})
 	fields := []zh2.Header{{Name: ":method", Value: "CONNECT"}, {Name: ":authority"}}
@@ -139,7 +277,11 @@ func TestConnectIPv6LiteralGrammar(t *testing.T) {
 			}
 		}
 	}
-	for _, addr := range []string{"", "::", "::1", "f::1::2", "::12345", "::1g", "::ffff:192.0.2", "::ffff:192.00.2.1", "::ffff:192.0.2.256", "::ffff:192.0.2.1.1", "::ffff:192.0.2.1:", "fe80::1%en0"} {
+	for _, addr := range []string{
+		"", "::", "::1", "f::1::2", "::12345", "::1g", "fe80::1%en0",
+		"::ffff:192.0.2", "::ffff:192.00.2.1", "::ffff:192.0.2.256",
+		"::ffff:192.0.2.1.1", "::ffff:192.0.2.1:", "::ffff:192..2.1", "::ffff:192.0.x.1",
+	} {
 		check(addr)
 	}
 }
@@ -154,6 +296,12 @@ func TestOrdinaryConnectHostAgreement(t *testing.T) {
 		{"a%62.test:443", []string{"AB.test:443"}, true},
 		{"[2001:db8::1]:443", []string{"[2001:0db8:0:0:0:0:0:1]:443"}, true},
 		{"[vF.a:b]:443", []string{"[Vf.A:B]:443"}, true},
+		{"[vF.a:b]:443", []string{"[vF.a:c]:443"}, false},
+		{"[vG.a:b]:443", nil, false},
+		{"[vF.a%3Ab]:443", nil, false},
+		{"[vF.a/b]:443", nil, false},
+		{"a?b:443", nil, false},
+		{"a/b:443", nil, false},
 		{"alpha.test:443", []string{"beta.test:443"}, false},
 		{"alpha.test:443", []string{"alpha.test:443", "beta.test:443"}, false},
 		{"alpha.test:443", []string{"alpha.test:80"}, false},
@@ -229,6 +377,44 @@ func TestConnectAuthorityAdmissionAllocations(t *testing.T) {
 	}
 }
 
+// A malformed :path rejects the stream after decoding the entire field block.
+// Two incremental literals cost 34 bytes each. Once the older field is
+// evicted, growing the table cannot make it visible to a sibling again.
+func TestRejectedTargetTableHistory(t *testing.T) {
+	for _, limit := range []byte{67, 68} {
+		delivered := false
+		c := rawServer(t, zh2.Options{OnHeaders: func(s zh2.StreamRef, fields []zh2.Header, end bool) {
+			if s.ID() != 5 || !end || len(fields) != 5 || fields[4] != (zh2.Header{Name: "x", Value: "a"}) {
+				t.Fatalf("unexpected delivery on stream %d: %v", s.ID(), fields)
+			}
+			delivered = true
+		}})
+		const last = zh2.FlagEndHeaders | zh2.FlagEndStream
+		// Both openings send GET http://a/%. Lower the table limit before
+		// inserting the second field, so retaining the first costs 68 bytes.
+		bad := []byte{0x82, 0x86, 0x01, 1, 'a', 0x04, 2, '/', '%'}
+		for i, block := range [][]byte{
+			slices.Concat(bad, []byte{0x40, 1, 'x', 1, 'a'}),
+			slices.Concat([]byte{0x3f, limit - 31}, bad, []byte{0x40, 1, 'y', 1, 'b'}),
+		} {
+			id := uint32(2*i + 1)
+			if err := input(t, c, wire(zh2.FrameHeaders, last, id, block)); err != nil {
+				t.Fatal(err)
+			}
+			if fs := outputs(t, c); len(fs) != 1 || fs[0].Type != zh2.FrameRSTStream || fs[0].StreamID != id {
+				t.Fatalf("expected reset on stream %d, got %v", id, fs)
+			}
+		}
+		// Raise the limit to 128, then use dynamic index 63 for x: a.
+		block := []byte{0x3f, 128 - 31, 0x82, 0x86, 0x01, 1, 'a', 0x84, 0xbf}
+		err := input(t, c, wire(zh2.FrameHeaders, last, 5, block))
+		if limit == 67 && (err != zh2.ErrHpackIndexBounds || delivered) ||
+			limit == 68 && (err != nil || !delivered) {
+			t.Fatalf("limit %d: delivered=%t err=%v", limit, delivered, err)
+		}
+	}
+}
+
 func TestCoreRequestTargetScheme(t *testing.T) {
 	for _, scheme := range []string{"http", "HTTP", "https", "hTtPs"} {
 		port, wrongPort := ":80", ":443"
@@ -245,6 +431,15 @@ func TestCoreRequestTargetScheme(t *testing.T) {
 				valid                       bool
 			}{
 				{"path-query", "/resource?q=x", "example.test", "", true},
+				{"escaped-octets", "/%5B%2f%5D?x=%25%3F", "example.test", "", true},
+				{"query-delimiters", "//a:@!$&'()*+,;=?a/b??", "example.test", "", true},
+				{"incomplete-escape", "/sale/50%", "example.test", "", false},
+				{"short-escape", "/sale/50%2", "example.test", "", false},
+				{"bad-query-escape", "/sale?off=%2G", "example.test", "", false},
+				{"brackets", "/items[1]", "example.test", "", false},
+				{"query-brackets", "/items?key[]=1", "example.test", "", false},
+				{"query-bar", "/items?x=a|b", "example.test", "", false},
+				{"unescaped-utf8", "/café", "example.test", "", false},
 				{"default-port", "/", "example.test" + port, "EXAMPLE.TEST", true},
 				{"empty-port", "/", "example.test:", "example.test" + port, true},
 				{"ipv6", "/", "[2001:db8::1]" + port, "[2001:0db8:0:0:0:0:0:1]", true},
@@ -293,8 +488,8 @@ func TestCoreRequestTargetScheme(t *testing.T) {
 							}
 							return
 						}
-						if err == nil || s != (zh2.StreamRef{}) || ticket != (zh2.Ticket{}) {
-							t.Fatal("invalid target admitted")
+						if err != zh2.ErrHeaders || s != (zh2.StreamRef{}) || ticket != (zh2.Ticket{}) {
+							t.Fatalf("invalid target: stream=%d ticket=%v err=%v", s.ID(), ticket, err)
 						}
 						if s, _, err := c.Request(valid, !extended); err != nil || s.ID() != 1 {
 							t.Fatalf("rejection consumed admission: stream=%d err=%v", s.ID(), err)
@@ -304,8 +499,8 @@ func TestCoreRequestTargetScheme(t *testing.T) {
 						calls := 0
 						opts.OnHeaders = func(_ zh2.StreamRef, headers []zh2.Header, _ bool) {
 							calls++
-							if headers[1].Value != scheme {
-								t.Fatal("scheme spelling changed")
+							if headers[1].Value != scheme || tc.valid && headers[3].Value != tc.path {
+								t.Fatal("request target spelling changed")
 							}
 						}
 						c := rawServer(t, opts)

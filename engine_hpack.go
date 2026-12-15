@@ -8,27 +8,24 @@ package zh2
 // dynamic table. Table insertion cannot invalidate earlier fields in a block.
 type boundedDecoder struct{ table dynamicTable }
 
-func (d *boundedDecoder) lookup(index uint64) (Header, error) {
+func (d *boundedDecoder) lookup(dst []byte, index uint64, full bool) ([]byte, Header, error) {
 	if index == 0 {
-		return Header{}, ErrHpackIndexZero
+		return dst, Header{}, ErrHpackIndexZero
 	}
-	if index <= uint64(len(staticTable)) {
-		return staticTable[index-1], nil
+	if index > uint64(len(staticTable)) {
+		return d.table.ring.read(dst, index-uint64(len(staticTable))-1, full)
 	}
-	index -= uint64(len(staticTable)) + 1
-	if index >= uint64(len(d.table.entries)) {
-		return Header{}, ErrHpackIndexBounds
+	// Static strings survive every table change. Charge them against
+	// the tail of dst so copied bytes stay contiguous at the front.
+	h := staticTable[index-1]
+	if !full {
+		h.Value = ""
 	}
-	return d.table.entries[index], nil
-}
-
-func appendBounded(dst []byte, s string) ([]byte, string, error) {
-	if len(s) > cap(dst)-len(dst) {
-		return dst, "", ErrCapacity
+	n := len(h.Name) + len(h.Value)
+	if n > cap(dst)-len(dst) {
+		return dst, Header{}, ErrCapacity
 	}
-	n := len(dst)
-	dst = append(dst, s...)
-	return dst, borrowedString(dst[n:]), nil
+	return dst[: len(dst) : cap(dst)-n], h, nil
 }
 
 func decodeBoundedString(src, dst []byte) ([]byte, []byte, string, error) {
@@ -74,7 +71,7 @@ func (d *boundedDecoder) decode(src []byte, fields []Header, storage []byte) ([]
 			if err != nil {
 				return fields, storage, err
 			}
-			if n > 4096 {
+			if n > tableBytes {
 				return fields, storage, ErrHpackTableSizeLimit
 			}
 			d.table.setMaxSize(uint32(n))
@@ -99,27 +96,18 @@ func (d *boundedDecoder) decode(src []byte, fields []Header, storage []byte) ([]
 		src = rest
 		var h Header
 		if indexed || index != 0 {
-			h, err = d.lookup(index)
-			if err != nil {
-				return fields, storage, err
-			}
-			storage, h.Name, err = appendBounded(storage, h.Name)
-			if err != nil {
-				return fields, storage, err
-			}
+			storage, h, err = d.lookup(storage, index, indexed)
 		} else {
 			src, storage, h.Name, err = decodeBoundedString(src, storage)
-			if err != nil {
-				return fields, storage, err
-			}
-		}
-		if indexed {
-			storage, h.Value, err = appendBounded(storage, h.Value)
-		} else {
-			src, storage, h.Value, err = decodeBoundedString(src, storage)
 		}
 		if err != nil {
 			return fields, storage, err
+		}
+		if !indexed {
+			src, storage, h.Value, err = decodeBoundedString(src, storage)
+			if err != nil {
+				return fields, storage, err
+			}
 		}
 		if insert {
 			d.table.add(h)

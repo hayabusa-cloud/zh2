@@ -8,10 +8,12 @@ package urex_test
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
 	h2urex "code.hybscloud.com/zh2/urex"
@@ -19,15 +21,21 @@ import (
 
 func TestEndWithBufferedData(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		tail        []byte
-		want        error
-		outputFirst bool
+		name           string
+		tail           []byte
+		want           error
+		outputFirst    bool
+		stopOnData     bool
+		stopOnComplete bool
 	}{
-		{"complete", nil, nil, false},
-		{"partial", []byte{0, 0, 8}, zh2.ErrProtocolError, false},
-		{"output-first/complete", nil, nil, true},
-		{"output-first/partial", []byte{0, 0, 8}, zh2.ErrProtocolError, true},
+		{name: "complete"},
+		{name: "partial", tail: []byte{0, 0, 8}, want: zh2.ErrProtocolError},
+		{name: "output-first/complete", outputFirst: true},
+		{name: "output-first/partial", tail: []byte{0, 0, 8}, want: zh2.ErrProtocolError, outputFirst: true},
+		{name: "abort-on-data/more", want: iox.ErrMore, stopOnData: true},
+		{name: "abort-on-data/would-block", want: iox.ErrWouldBlock, stopOnData: true},
+		{name: "abort-on-data/wrapped", want: fmt.Errorf("stop: %w", iox.ErrMore), stopOnData: true},
+		{name: "abort-on-completion", stopOnComplete: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stream zh2.StreamRef
@@ -36,19 +44,39 @@ func TestEndWithBufferedData(t *testing.T) {
 			var cause error
 			var resets, closes int
 			var resumes, previous int
+			stoppedAt := -1
+			stop := func() {
+				stoppedAt = len(delivered)
+				stream.Connection().Abort(tc.want)
+			}
 			p := oneOutputRecord(t)
 			check := func(e urex.Endpoint, f urex.Frontier) error {
+				if stoppedAt >= 0 {
+					t.Error("resume check after abort")
+				}
 				resumes++
 				return p.Check(e, f)
 			}
 			rt, binding := nativeWith(t, h2urex.Options{Residents: 1, Quantum: 1, Policy: p, Check: check, Core: zh2.Options{
 				OnHeaders: func(s zh2.StreamRef, _ []zh2.Header, _ bool) { stream = s },
+				OnComplete: func(ticket zh2.Ticket) {
+					if r, ok := ticket.Observe(); !ok || !r.Done || !r.Released || r.Err != zh2.ErrClosed || r.WireWritten != 0 {
+						t.Fatalf("unsent response %+v, valid=%t", r, ok)
+					}
+					if err := ticket.Return(); err != nil {
+						t.Fatal(err)
+					}
+					stop()
+				},
 				OnData: func(_ zh2.StreamRef, chunk zh2.DataChunk, _ bool) {
 					if len(delivered) != 0 && previous == resumes {
 						t.Errorf("two DATA deliveries shared resume check %d with a quantum of one", resumes)
 					}
 					previous = resumes
 					delivered = append(delivered, chunk.Bytes()...)
+					if tc.stopOnData && len(delivered) == 10 {
+						stop()
+					}
 					if len(delivered) == 1 {
 						var err error
 						loan, err = chunk.Retain()
@@ -120,6 +148,12 @@ func TestEndWithBufferedData(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.stopOnComplete {
+				// OutputEnd settles this response before the first EOF parser check.
+				if _, err := stream.SendHeaders([]zh2.Header{{Name: ":status", Value: "204"}}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := opts.Stream.End(e, urex.Output); err != nil {
 				t.Fatal(err)
 			}
@@ -136,11 +170,21 @@ func TestEndWithBufferedData(t *testing.T) {
 				}
 			}
 			poll(t, rt, func() bool { return closes > 0 })
-			if closes != 1 || cause != tc.want || resets != 1 || !bytes.Equal(delivered, want) || !bytes.Equal(loan.Bytes(), want[:1]) || core.Retired() {
+			wantResets := 1
+			if tc.stopOnData || tc.stopOnComplete {
+				if stoppedAt < 0 || stoppedAt >= len(want) {
+					t.Fatalf("expected abort with buffered input, stopped at %d", stoppedAt)
+				}
+				want, wantResets = want[:stoppedAt], 0
+			}
+			held := want[:min(1, len(want))]
+			if closes != 1 || cause != tc.want || resets != wantResets || !bytes.Equal(delivered, want) || !bytes.Equal(loan.Bytes(), held) || core.Retired() != (len(held) == 0) {
 				t.Errorf("close=%v calls=%d resets=%d delivered=%q held=%q retired=%t", cause, closes, resets, delivered, loan.Bytes(), core.Retired())
 			}
-			if err := loan.Return(); err != nil {
-				t.Fatal(err)
+			if len(held) != 0 {
+				if err := loan.Return(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if !core.Retired() {
 				t.Fatal("final loan return did not permit retirement")
