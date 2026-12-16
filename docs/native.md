@@ -4,6 +4,8 @@ Import `code.hybscloud.com/zh2/urex` with an alias such as `h2urex`. Create a bi
 
 Pass any child protocol owners to `binding.Middleware(children...)`. The call copies the list of owners, so you can reuse the slice immediately. Keep the owners themselves stable. The runtime follows those references during setup to register drivers and connection finalizers.
 
+Pass child providers, runtime binders and connection finalizers as non-nil pointers, whether they appear in `children` or as the downstream handler. For example, if `RuntimeChildren` has a pointer receiver, use `binding.Middleware()(&events)`. Passing `events` by value makes `urex.NewRuntime` return `urex.ErrInvalidHandlerGraph`. An event-only handler such as `urex.NoopHandler{}` can still be a value.
+
 The binding assigns a server core to each accepted inbound connection and a client core when an outbound TCP connection succeeds. The `ByteStream` open hook associates the native endpoint with its HTTP/2 core. The driver checks `urex.ResumeFrontier` before starting the core, even when middleware filters the accept or connect notification.
 
 `Runtime.Connect` can return a handle while TCP is still connecting. If the peer then refuses the connection, urex reports the cause through `Handler.HandleError`. HTTP/2 never starts, so neither `OnReady` nor `OnClose` runs. A single-connection probe can finish on that error. On a shared runtime, the error callback receives only the context and cause. `ServeMux.OnDisconnect` identifies the closing connection by its `urex.Conn`.

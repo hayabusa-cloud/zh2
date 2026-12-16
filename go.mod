@@ -10,7 +10,7 @@ require (
 	code.hybscloud.com/sess v0.2.1
 	code.hybscloud.com/takt v0.3.0
 	code.hybscloud.com/tempo v0.1.1
-	code.hybscloud.com/urex v0.2.3
+	code.hybscloud.com/urex v0.2.5
 	code.hybscloud.com/uring v0.1.2
 )
 

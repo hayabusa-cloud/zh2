@@ -215,6 +215,9 @@ func (b *Binding) Configure(o urex.RuntimeOptions) (urex.RuntimeOptions, error) 
 // Middleware mounts the binding once and forwards events to next.
 // It captures the child owners now so the caller can reuse the slice.
 // The runtime discovers the driver, binding and children during setup.
+// Pass child providers, runtime binders and connection finalizers as
+// non-nil pointers in both children and next. Passing one by value
+// makes [urex.NewRuntime] return [urex.ErrInvalidHandlerGraph].
 // Call Middleware once per binding. If ring setup fails while all owners
 // remain unbound, retry runtime construction with the assembled handler.
 func (b *Binding) Middleware(children ...any) urex.Middleware {
