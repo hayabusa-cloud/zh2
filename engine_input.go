@@ -511,6 +511,7 @@ func (c *Conn) receiveSettings(f Frame) error {
 func (c *Conn) applySettings(payload []byte) error {
 	next := c.peer
 	peak := next.InitialWindowSize
+	previous := peak                   // size before the last distinct window change
 	smallest := uint32(tableBytes + 1) // no header table update yet
 	var err error
 	for len(payload) != 0 {
@@ -520,19 +521,23 @@ func (c *Conn) applySettings(payload []byte) error {
 			err = ErrProtocolError
 			break
 		}
+		before := next.InitialWindowSize
 		if err = next.applySetting(s); err != nil {
 			break
 		}
 		switch s.ID {
 		case SettingsInitialWindowSize:
 			peak = max(peak, s.Value)
+			if before != s.Value {
+				previous = before
+			}
 		case SettingsHeaderTableSize:
 			smallest = min(smallest, s.Value, tableBytes)
 		}
 	}
 
 	// An earlier overflow takes precedence over a later invalid setting.
-	if !c.adjustSendWindows(peak, next.InitialWindowSize) {
+	if !c.adjustSendWindows(peak, previous, next.InitialWindowSize) {
 		return ErrFlowControlOverflow
 	}
 	if err != nil {
@@ -554,9 +559,9 @@ func (c *Conn) applySettings(payload []byte) error {
 // initial size. Check the largest increase, then apply only the net change.
 // DATA leaves nonnegative credit or preserves existing debt. A window
 // therefore stays at least the current initial size minus 2^31-1.
-func (c *Conn) adjustSendWindows(peak, final uint32) bool {
+func (c *Conn) adjustSendWindows(peak, previous, final uint32) bool {
 	initial := c.peer.InitialWindowSize
-	if peak == initial && final == initial || c.streamRoot == 0 {
+	if previous == final || c.streamRoot == 0 {
 		return true
 	}
 	limit := int32(0x7fffffff - (peak - initial))
@@ -574,7 +579,7 @@ func (c *Conn) adjustSendWindows(peak, final uint32) bool {
 				return false
 			}
 			s.stream.SendWindow.size += delta
-			if s.dataReopened(delta) {
+			if s.updateSendDebt(delta, previous < final) {
 				c.markHead(i)
 			}
 		}
@@ -582,12 +587,15 @@ func (c *Conn) adjustSendWindows(peak, final uint32) bool {
 	return true
 }
 
-// Recheck a parked head when stream credit turns positive, even if
-// the connection still has no credit.
-func (s *streamSlot) dataReopened(delta int32) bool {
-	// The old window was nonpositive exactly when the new one is at most delta.
-	n := s.stream.SendWindow.size
-	return n > 0 && n <= delta && s.commandHead != 0
+// At zero, the last distinct change came from below exactly when it
+// increased the window. Equal settings leave that history intact.
+func (s *streamSlot) updateSendDebt(delta int32, grew bool) bool {
+	w := s.stream.SendWindow.size
+	held := s.sendDebt
+	s.sendDebt = w < 0 || w == 0 && grew
+	// Recheck a parked head when credit turns positive or when a
+	// SETTINGS sequence clears debt and finishes back at zero.
+	return s.commandHead != 0 && (w > 0 && w <= delta || held && !s.sendDebt)
 }
 
 func (c *Conn) receiveWindow(f Frame) error {
@@ -623,9 +631,9 @@ func (c *Conn) receiveWindow(f Frame) error {
 		if e := s.stream.SendWindow.Update(int32(n)); e != nil {
 			return c.streamError(i, ErrCodeFlowControlError)
 		}
-		if s.dataReopened(int32(n)) {
-			c.markHead(i)
-			reopened = c.sendWindow > 0
+		if s.updateSendDebt(int32(n), true) {
+			gate := c.markHead(i)
+			reopened = c.sendWindow > 0 || gate == immediate
 		}
 	}
 	// More credit can change the next frame's size. Only newly usable
@@ -737,8 +745,7 @@ func (c *Conn) receiveHeaders(f Frame) error {
 		if err != nil {
 			return c.streamError(i, ErrCodeProtocolError)
 		}
-		s.connect = method == "CONNECT"
-		s.head = method == "HEAD"
+		s.method = method
 		s.remoteRemaining = length
 		s.remoteHeaders = true
 	} else {
@@ -750,7 +757,7 @@ func (c *Conn) receiveHeaders(f Frame) error {
 			s.remoteHeaders = true
 			s.noResponseTrailers = responseForbidsTrailers(status)
 			s.remoteRemaining = length
-			if s.connect && status < 300 {
+			if s.method == methodConnect && status < 300 {
 				s.stream.Mode = StreamModeTunnel
 				s.localRemaining = -1
 			}

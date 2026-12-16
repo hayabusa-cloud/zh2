@@ -89,9 +89,7 @@ func (o Output) Ready() (bool, error) {
 		cmd := &c.commands[x.command]
 		var data []byte
 		if cmd.kind == FrameData {
-			demand := int32(x.n - frameHeaderSize)
-			if !x.accepted && demand > 0 &&
-				(c.sendWindow < demand || c.streams[x.stream].stream.SendWindow.size < demand) {
+			if !x.accepted && !c.dataReady(x) {
 				return false, nil
 			}
 			data = c.commandStorage(x.command)[cmd.pos:cmd.size]
@@ -102,6 +100,15 @@ func (o Output) Ready() (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+func (c *Conn) dataReady(x *outputState) bool {
+	s := &c.streams[x.stream]
+	n := int32(x.n - frameHeaderSize)
+	if n == 0 {
+		return s.allowsEmptyData(x.flags&FlagEndStream != 0)
+	}
+	return c.sendWindow >= n && s.stream.SendWindow.size >= n
 }
 
 func (c *Conn) closeError() error {
@@ -547,16 +554,27 @@ const (
 	noCommand
 )
 
+// An empty END_STREAM is always permitted by flow control. Other empty
+// DATA can use an exhausted window unless a reduction put it in debt.
+func (s *streamSlot) allowsEmptyData(end bool) bool {
+	return end || !s.sendDebt
+}
+
 func (c *Conn) headGate(s *streamSlot) commandGate {
 	if s.commandHead == 0 {
 		return noCommand
 	}
 	cmd := &c.commands[s.commandHead-1]
-	if cmd.kind == FrameData && cmd.pos < cmd.size {
-		if s.stream.SendWindow.size <= 0 {
+	if cmd.kind == FrameData {
+		if cmd.pos < cmd.size {
+			if s.stream.SendWindow.size <= 0 {
+				return noCommand
+			}
+			return needWindow
+		}
+		if !s.allowsEmptyData(cmd.end) {
 			return noCommand
 		}
-		return needWindow
 	}
 	if cmd.kind == FrameHeaders && !s.localOpened && c.role == ClientRole {
 		return needOpening

@@ -41,8 +41,7 @@ func (c *Conn) Request(headers []Header, end bool) (StreamRef, Ticket, error) {
 	if err != nil {
 		return StreamRef{}, Ticket{}, err
 	}
-	connect := method == "CONNECT"
-	if length > 0 && (end || connect) {
+	if length > 0 && (end || method == methodConnect) {
 		return StreamRef{}, Ticket{}, ErrHeaders
 	}
 	if err := c.checkHeaders(headers); err != nil {
@@ -60,8 +59,7 @@ func (c *Conn) Request(headers []Header, end bool) (StreamRef, Ticket, error) {
 		return c.refusedRequest(iox.ErrWouldBlock)
 	}
 	s := &c.streams[i]
-	s.connect = connect
-	s.head = method == "HEAD"
+	s.method = method
 	s.localRemaining = length
 	c.admitHeaders(slot, i, headers, end)
 	s.localHeaders = true
@@ -136,7 +134,7 @@ func (r StreamRef) sendHeaders(s *streamSlot, headers []Header, end bool) (Ticke
 	if !s.stream.canSendData() {
 		return Ticket{}, ErrStreamClosed
 	}
-	if s.stream.Mode == StreamModeTunnel || c.role == ClientRole && s.connect && !s.remoteHeaders {
+	if s.stream.Mode == StreamModeTunnel || c.role == ClientRole && s.method == methodConnect && !s.remoteHeaders {
 		return Ticket{}, ErrInvalidTransition
 	}
 	initial := c.role == ServerRole && !s.localHeaders
@@ -175,7 +173,7 @@ func (r StreamRef) sendHeaders(s *streamSlot, headers []Header, end bool) (Ticke
 	if !initial || status >= 200 {
 		s.localHeaders = true
 	}
-	if s.connect && initial && status >= 200 && status < 300 {
+	if s.method == methodConnect && initial && status >= 200 && status < 300 {
 		s.stream.Mode = StreamModeTunnel
 		s.remoteRemaining = -1
 	}
@@ -193,7 +191,7 @@ func (r StreamRef) SendConnectResponse(status string, end bool) (Ticket, error) 
 	if s == nil {
 		return Ticket{}, ErrStale
 	}
-	if !s.connect {
+	if s.method != methodConnect {
 		return Ticket{}, ErrInvalidTransition
 	}
 	c := r.conn
@@ -217,7 +215,7 @@ func (r StreamRef) SendData(data []byte, end bool) (Ticket, error) {
 	if !s.localHeaders || !s.stream.canSendData() {
 		return Ticket{}, ErrInvalidTransition
 	}
-	if c.role == ClientRole && s.connect && s.stream.Mode != StreamModeTunnel && len(data) != 0 {
+	if c.role == ClientRole && s.method == methodConnect && s.stream.Mode != StreamModeTunnel && len(data) != 0 {
 		return Ticket{}, ErrInvalidTransition
 	}
 	if len(data) > c.opts.CommandBytes {
@@ -408,21 +406,28 @@ func parseContentLength(previous int64, value string) (int64, error) {
 	return n, nil
 }
 
-func validateRequest(headers []Header, enabled bool, role Role) (string, int64, error) {
+func validateRequest(headers []Header, enabled bool, role Role) (methodKind, int64, error) {
 	target := requestTarget{fields: headers}
 	fields, ok := target.readPseudo()
 	if ok {
 		hosts, length, valid := validateRequestFields(fields)
 		if valid && target.valid(hosts, role, enabled) {
-			return target.value(target.method), length, nil
+			switch target.value(target.method) {
+			case "HEAD":
+				return methodHead, length, nil
+			case "CONNECT":
+				return methodConnect, length, nil
+			default:
+				return methodOther, length, nil
+			}
 		}
 	}
 	// Disabled Extended CONNECT takes precedence even when a malformed
 	// field precedes the method or protocol. Only refusals need this probe.
 	if !enabled && IsExtendedConnect(headers) {
-		return "", 0, ErrConnectNotEnabled
+		return methodOther, 0, ErrConnectNotEnabled
 	}
-	return "", 0, ErrHeaders
+	return methodOther, 0, ErrHeaders
 }
 
 // Only the span from the first Host through the last can require a second
@@ -478,7 +483,7 @@ func (s *streamSlot) validateResponse(headers []Header, role Role) (int, int64, 
 		return 0, -1, ErrHeaders
 	}
 	code := int(status[0]-'0')*100 + int(status[1]-'0')*10 + int(status[2]-'0')
-	tunnel := s.connect && code >= 200 && code < 300
+	tunnel := s.method == methodConnect && code >= 200 && code < 300
 	if hasLength && role == ServerRole && (code < 200 || code == 204 || tunnel) {
 		return 0, -1, ErrHeaders
 	}
@@ -489,11 +494,11 @@ func (s *streamSlot) validateResponse(headers []Header, role Role) (int, int64, 
 	if hasLength {
 		var err error
 		length, err = contentLength(headers)
-		if err != nil || code == 205 && !s.head && length > 0 {
+		if err != nil || code == 205 && s.method != methodHead && length > 0 {
 			return 0, -1, ErrHeaders
 		}
 	}
-	if code >= 200 && (s.head || code == 204 || code == 205 || code == 304) {
+	if code >= 200 && (s.method == methodHead || code == 204 || code == 205 || code == 304) {
 		length = 0
 	}
 	return code, length, nil

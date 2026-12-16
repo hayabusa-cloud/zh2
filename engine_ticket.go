@@ -94,12 +94,14 @@ func (c *Conn) availableCommand() int {
 }
 
 // A new head or restored stream window can enable an older command.
-func (c *Conn) markHead(stream int) {
+func (c *Conn) markHead(stream int) commandGate {
 	s := &c.streams[stream]
-	if gate := c.headGate(s); gate != noCommand {
+	gate := c.headGate(s)
+	if gate != noCommand {
 		c.candidates.Add(stream)
 		c.commandCursor[gate] = c.older(c.commandCursor[gate], s.commandHead)
 	}
+	return gate
 }
 
 func (c *Conn) commandStart(slot int) int { return c.blockSize + slot*c.commandStride }

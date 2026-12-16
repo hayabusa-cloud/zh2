@@ -4,6 +4,15 @@
 
 package zh2
 
+// Only HEAD and CONNECT need distinct handling after request admission.
+type methodKind uint8
+
+const (
+	methodOther methodKind = iota
+	methodHead
+	methodConnect
+)
+
 type streamSlot struct {
 	stream                          Stream
 	child                           [4]uint16 // stream lookup links, slot plus one or zero
@@ -12,13 +21,15 @@ type streamSlot struct {
 	resetCode                       uint32
 	commandHead, commandTail        uint16 // unfinished command slots plus one, zero when empty
 
-	pins                              uint8 // a delivery callback and at most one nested OnReset on this slot
-	used, reset                       bool
-	remoteHeaders, localHeaders       bool
-	connect, head, noResponseTrailers bool
-	localOpened, localEnded           bool // transport admitted the opening HEADERS or local END_STREAM
-	requestHeld                       bool // client request still counted, independently of slot lifetime
-	withdrawOnEnd                     bool // peer end can cancel a private reset after the local end
+	pins                        uint8 // a delivery callback and at most one nested OnReset on this slot
+	used, reset                 bool
+	remoteHeaders, localHeaders bool
+	method                      methodKind
+	noResponseTrailers          bool
+	localOpened, localEnded     bool // transport admitted the opening HEADERS or local END_STREAM
+	requestHeld                 bool // client request still counted, independently of slot lifetime
+	sendDebt                    bool // send window went negative and has not yet become positive
+	withdrawOnEnd               bool // peer end can cancel a private reset after the local end
 }
 
 // A queued END_STREAM can set StreamClosed while the stream still needs

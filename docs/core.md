@@ -6,7 +6,9 @@ The first byte of a frame determines which local SETTINGS it can use. If that by
 
 An ACK that starts before transport admission causes a connection `PROTOCOL_ERROR`. The first valid ACK applies any reduction in the initial receive window to existing streams. A second ACK has no outstanding SETTINGS to confirm.
 
-The peer can change the initial send window several times in one SETTINGS frame. The largest increase must fit every active send window, even if the peer immediately lowers the limit again. The final size determines how much credit remains. If a stream's credit goes negative, WINDOW_UPDATE must bring it above zero before that stream can send more payload. Other streams can still send. The core checks the settings in order and acknowledges the frame once. [RFC 9113 §6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2)
+The peer can change the initial send window several times in one SETTINGS frame. The largest increase must fit every active send window, even if the peer immediately lowers the limit again. The core checks the settings in order and acknowledges the frame once. [RFC 9113 §6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2)
+
+An empty DATA frame normally needs no credit. If a reduction takes a stream's window below zero, new DATA on that stream must wait until its window becomes positive. Returning to zero is insufficient. An empty frame carrying END_STREAM can still close the stream. The core rechecks prepared frames before transport admission and lets accepted frames finish. Other streams can continue sending. [RFC 9113 §6.9.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1)
 
 When the peer changes the HPACK table size several times between field blocks, the smallest capacity determines which entries survive. The encoder signals that minimum and the final capacity at the start of the next block. If both sizes match, one update suffices. [RFC 7541 §4.2](https://www.rfc-editor.org/rfc/rfc7541.html#section-4.2)
 

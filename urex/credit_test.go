@@ -407,6 +407,29 @@ func TestNativeDataSelectionUsesStreamCredit(t *testing.T) {
 	}
 }
 
+func TestNativeEmptyDataAfterWindowReduction(t *testing.T) {
+	p := newCreditPeer(t, 5)
+	for _, id := range []uint32{1, 3} {
+		p.send(id, []byte("x"), false)
+		p.expect(id, "x", false)
+	}
+	p.resize(0)
+	p.ack()
+
+	// Streams 1 and 3 owe one byte. Stream 5 has never gone negative.
+	waiting := p.send(1, nil, false)
+	p.send(3, nil, true)
+	p.send(5, nil, false)
+	p.expect(3, "", true)
+	p.expect(5, "", false)
+	if r, ok := waiting.Observe(); !ok || r.Done || r.WireWritten != 0 {
+		t.Fatalf("parked empty DATA: %+v, valid=%t", r, ok)
+	}
+	p.grant(1, 2)
+	p.expect(1, "", false)
+	poll(t, p.rt, p.settled)
+}
+
 // Both targets need two units of private credit. One owes a byte and
 // has an older competitor. The other needs two fresh bytes. Alternate
 // stream and connection grants to expose the different service histories.

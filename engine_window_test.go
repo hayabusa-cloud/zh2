@@ -191,6 +191,100 @@ func TestCoreOldestCommandAfterSlotReuse(t *testing.T) {
 	}
 }
 
+func setPeerWindows(t *testing.T, c *zh2.Conn, sizes ...uint32) {
+	t.Helper()
+	var settings []zh2.Setting
+	for _, n := range sizes {
+		settings = append(settings, zh2.Setting{ID: zh2.SettingsInitialWindowSize, Value: n})
+	}
+	if err := input(t, c, wire(zh2.FrameSettings, 0, 0, zh2.EncodeSettings(settings))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmptyDataAfterWindowReduction(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
+	const initial = zh2.DefaultInitialWindowSize
+	setPeerWindows(t, c, initial)
+	s, _, err := c.Request(requestFields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendData(make([]byte, initial), false); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+
+	// Normal exhaustion of both windows still permits an empty frame.
+	if _, err := s.SendData(nil, false); err != nil {
+		t.Fatal(err)
+	}
+	o := borrowScheduledFrame(t, c, zh2.FrameData, s.ID(), 0)
+	setPeerWindows(t, c, initial-1)
+	if ready, err := o.Ready(); ready || err != nil {
+		t.Fatalf("prepared DATA at -1: ready=%t err=%v", ready, err)
+	}
+	if err := o.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	for _, credit := range []int{-1, 0} {
+		if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+			t.Fatalf("empty DATA at %d after reduction: %v", credit, err)
+		}
+		if err := input(t, c, wire(zh2.FrameWindowUpdate, 0, s.ID(), zh2.EncodeWindowUpdate(1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The connection still has zero credit. Once admitted, a second
+	// reduction cannot withdraw the remaining bytes of the frame.
+	o = borrowScheduledFrame(t, c, zh2.FrameData, s.ID(), 0)
+	if err := o.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Advance(1, nil); err != iox.ErrWouldBlock {
+		t.Fatal(err)
+	}
+	setPeerWindows(t, c, initial-3)
+	if ready, err := o.Ready(); !ready || err != nil {
+		t.Fatalf("accepted DATA at -1: ready=%t err=%v", ready, err)
+	}
+	if err := o.Advance(len(o.Bytes()), nil); err != nil {
+		t.Fatal(err)
+	}
+	admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+		t.Fatalf("unexpected output after DATA: %v", err)
+	}
+}
+
+func TestEmptyDataAcrossRepeatedSettings(t *testing.T) {
+	c := core(t, zh2.ClientRole, zh2.Options{OnComplete: returning(t)})
+	setPeerWindows(t, c, 1)
+	s, _, err := c.Request(requestFields, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendData([]byte("x"), false); err != nil {
+		t.Fatal(err)
+	}
+	outputs(t, c)
+	if _, err := s.SendData(nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both frames peak at 2 and finish at 1. Only the first leaves
+	// the stream at zero after passing through negative credit.
+	setPeerWindows(t, c, 2, 0, 1, 1)
+	admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	if _, err := c.NextOutput(); err != iox.ErrWouldBlock {
+		t.Fatalf("empty DATA after -1 to 0: %v", err)
+	}
+	setPeerWindows(t, c, 2, 1, 1)
+	admitScheduledFrame(t, c, zh2.FrameSettings, 0, 0)
+	admitScheduledFrame(t, c, zh2.FrameData, s.ID(), 0)
+}
+
 // Each window can become usable first. The second grant must expose
 // the queued DATA even if the owner polled between every update.
 func TestBlockedDataBothWindows(t *testing.T) {
