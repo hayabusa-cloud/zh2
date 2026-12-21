@@ -1,5 +1,7 @@
 # Native urex binding
 
+Start with the [health server](../examples/health/main_linux.go) and [HEAD client](../examples/health/probe_linux.go). The server uses `ListenAndServe` to run the event loop. The client calls `Poll` itself so it can stop as soon as it has a complete response or an error.
+
 Import `code.hybscloud.com/zh2/urex` with an alias such as `h2urex`. Create a binding, call `Configure` and install its `Middleware` before `urex.NewRuntime`. The binding owns one `ByteStream`. `Configure` rejects a second stream or framed provider.
 
 Pass any child protocol owners to `binding.Middleware(children...)`. The call copies the list of owners, so you can reuse the slice immediately. Keep the owners themselves stable. The runtime follows those references during setup to register drivers and connection finalizers.
@@ -18,7 +20,7 @@ ByteStream OnData, OnReceipt and OnEnd belong to the native owner. Bytes receive
 
 Connections on the same runtime share one ring. By default, urex registers 512 buffers of 128 KiB each when `NewRuntime` creates the ring. On Linux, other rings under the same account can count against the locked memory limit. The kernel can still be releasing buffers after `Shutdown` returns. Leave room for that overlap when restarting a service.
 
-For a dedicated loopback test, import `code.hybscloud.com/uring` and add this option after `Configure` and before `NewRuntime`. It registers two fixed buffers (256 KiB total) and leaves the submission queue size unchanged.
+For a dedicated loopback test, import `code.hybscloud.com/uring` and add this option before creating the runtime. The [health check](../examples/health/main_linux.go) sets it on the options passed to `Configure` in each process. It registers two fixed buffers (256 KiB total) and leaves the submission queue size unchanged.
 
 ```go
 options.Options = append(options.Options, func(o *uring.Options) {
@@ -137,6 +139,10 @@ On the receiving connection, match the HTTP stream before passing a decision to 
 
 ## Waiting for a response
 
+In the [HEAD client](../examples/health/probe_linux.go), a single goroutine owns the runtime and one request. If the server sends `200` without `END_STREAM`, save the status and keep polling. If a reset arrives next, the response failed. If an empty DATA frame ends the stream, the response succeeded. A later connection close leaves that result intact.
+
+With two requests, keep a separate result for each caller. Suppose the client has one command slot and the peer allows one open stream. The first request takes the slot, so the second returns `iox.ErrWouldBlock`. Returning the first ticket frees the slot. The second request still has to wait for the first response to end. [Run this case](../agents/verification.md) to see which event allows the retry.
+
 Two callers can finish writing their requests before either response arrives. Resume the suspended send only when `Binding.Request` succeeds. Keep the ticket to identify the write and the full `StreamRef` to match the response. In `OnComplete`, inspect the result before returning the ticket to restore command capacity.
 
 If capacity runs out, retry the same send when capacity returns. A request guard can return any error, including `iox.ErrMore`. That still leaves the send unaccepted. Keep the original error for the caller to decide whether to retry or abandon the send. Passing it to `takt` as a dispatch result could resume a send that never acquired a stream.
@@ -166,7 +172,7 @@ A caller can stop waiting even after a reply arrives. On the same owner, remove 
 Run the example on Linux with the standard Go toolchain.
 
 ```sh
-go test -run '^TestNativeResponseSessions$' ./urex
+go test -count=1 -timeout=120s -run '^TestNativeResponseSessions$' ./urex
 ```
 
 ## Shutdown
