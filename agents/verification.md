@@ -12,9 +12,12 @@ For the portable core, routing and slot index tests, run the following command.
 go test -count=1 -timeout=120s . ./route ./internal/slots
 ```
 
-On Linux 6.18 or later with `io_uring` and loopback, [run the health check](../README.md#run-the-health-check). The [two-request test](../urex/response_session_test.go) checks that returning a ticket can free a command slot while the peer still limits the connection to one open stream.
+On Linux 6.18 or later with `io_uring` and loopback, [run the health check](../README.md#run-the-health-check). The [probe test](../examples/health/probe_linux_test.go) holds the peer’s stream limit at zero, then opens two slots and checks that only one request arrives. It also covers cancellation while waiting and a reset after `200`.
+
+The [two-request test](../urex/response_session_test.go) checks that returning a ticket can free a command slot while the peer still limits the connection to one open stream.
 
 ```sh
+go test -count=1 -timeout=120s -run '^TestProbeWaitsForStreamCapacity$' -v ./examples/health
 go test -count=1 -timeout=120s -run '^TestNativeResponseSessions$/^peer_limit_after_ticket_return$' -v ./urex
 ```
 

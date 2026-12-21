@@ -139,7 +139,9 @@ On the receiving connection, match the HTTP stream before passing a decision to 
 
 ## Waiting for a response
 
-In the [HEAD client](../examples/health/probe_linux.go), a single goroutine owns the runtime and one request. If the server sends `200` without `END_STREAM`, save the status and keep polling. If a reset arrives next, the response failed. If an empty DATA frame ends the stream, the response succeeded. A later connection close leaves that result intact.
+In the [HEAD client](../examples/health/probe_linux.go), a single goroutine owns the runtime and one request. `OnReady` runs once, even if the peer initially allows zero streams. The client saves the endpoint and tries `binding.Request` in the polling loop. On `iox.ErrWouldBlock`, it keeps the request pending until `Wake` signals another attempt. Once the core accepts the request, the client clears the pending flag so later wakes cannot submit it again.
+
+If the server sends `200` without `END_STREAM`, save the status and keep polling. If a reset arrives next, the response failed. If an empty DATA frame ends the stream, the response succeeded. A later connection close leaves that result intact.
 
 With two requests, keep a separate result for each caller. Suppose the client has one command slot and the peer allows one open stream. The first request takes the slot, so the second returns `iox.ErrWouldBlock`. Returning the first ticket frees the slot. The second request still has to wait for the first response to end. [Run this case](../agents/verification.md) to see which event allows the retry.
 

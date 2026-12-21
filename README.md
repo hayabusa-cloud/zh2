@@ -150,7 +150,7 @@ The example resets the stream on a send error. To wait for capacity instead, kee
 
 The [`probe` function](examples/health/probe_linux.go) sends one `HEAD /healthz` request. The `:authority` field holds the server address. Put the escaped path and optional query string in `:path`. The callbacks save the numeric status in the function’s named result, `status`.
 
-`OnReady` submits the request after the server’s first SETTINGS frame. If the TCP connection is refused, `events.OnError` can report the failure before HTTP/2 starts.
+When the server’s first SETTINGS frame arrives, `OnReady` saves the endpoint and schedules the first attempt. If the TCP connection is refused, `events.OnError` can report the failure before HTTP/2 starts.
 
 ```go
 request := []zh2.Header{
@@ -166,12 +166,18 @@ fail := func(cause error) {
 		failure = cause
 	}
 }
+var binding *h2urex.Binding
+var endpoint urex.Endpoint
+var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		if _, _, err := c.Request(request, true); err != nil {
-			fail(err)
+		endpoint, pending = binding.Endpoint(c)
+		if !pending {
+			fail(zh2.ErrStale)
 		}
+		wake = true
 	},
+	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
 		// The core validates :status. Copy its number before the fields expire.
 		for _, f := range fields {
@@ -215,7 +221,22 @@ The probe reserves one connection with `h2urex.New(h2urex.Options{Residents: 1, 
 
 One goroutine calls `Start` and `Connect`, then polls until the probe finishes or its five-second deadline expires. After each `Poll`, the probe checks `complete` before `failure`. A connection close later in the same poll leaves the completed response intact.
 
-To avoid polling continuously while idle, the probe uses `Backoff` from [iox](https://code.hybscloud.com/iox). It calls `Wait` on `iox.ErrWouldBlock` and `Reset` on progress. The same goroutine calls `Shutdown`.
+The server can temporarily set its stream limit to zero. If `binding.Request` returns `iox.ErrWouldBlock`, the probe keeps the request pending. `Wake` signals the loop to try again. Once the request is accepted, later wakes cannot send it again.
+
+```go
+if pending && wake {
+	// A wake permits one attempt. Only admission consumes the request.
+	wake = false
+	_, _, err := binding.Request(endpoint, request, true)
+	if err == nil {
+		pending = false
+	} else if !iox.IsWouldBlock(err) {
+		return 0, err
+	}
+}
+```
+
+When `Poll` returns `iox.ErrWouldBlock`, the probe calls `Wait` on an [iox](https://code.hybscloud.com/iox) `Backoff` to avoid spinning. It calls `Reset` on progress. The same goroutine calls `Shutdown`.
 
 ### Sharing a connection
 

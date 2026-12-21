@@ -118,18 +118,20 @@ jobs:
             test -x "$mode/route.test"
             test -x "$mode/slots.test"
             test -x "$mode/urex.test"
+            test -x "$mode/health.test"
             for binary in "$mode"/*.test; do
               run_suite "$binary" "$REPORT/$mode-$(basename "$binary" .test).log"
             done
           done
           if [[ "$COVERAGE" == true ]]; then
-            for package in zh2 route slots urex; do
+            for package in zh2 route slots urex health; do
               run_suite "coverage/$package.test" "$REPORT/coverage-$package.log" "-test.coverprofile=$REPORT/$package.out"
             done
             grep -Eq '^code\.hybscloud\.com/zh2/[^/]+\.go:' "$REPORT/zh2.out"
             grep -Eq '^code\.hybscloud\.com/zh2/route/[^/]+\.go:' "$REPORT/route.out"
             grep -Eq '^code\.hybscloud\.com/zh2/internal/slots/[^/]+\.go:' "$REPORT/slots.out"
             grep -Eq '^code\.hybscloud\.com/zh2/urex/[^/]+\.go:' "$REPORT/urex.out"
+            grep -Eq '^code\.hybscloud\.com/zh2/examples/health/probe_linux\.go:' "$REPORT/health.out"
           fi
       - name: Measure HTTP/2 exchange, routing, frame encoding and native service
         if: inputs.benchmarks
