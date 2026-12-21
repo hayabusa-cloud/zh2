@@ -6,17 +6,23 @@
 [![Coverage](https://codecov.io/gh/hayabusa-cloud/zh2/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zh2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+Go で構築する HTTP/2 クライアントとサーバー。
+
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
-`zh2` は [urex](https://code.hybscloud.com/urex) 上で動作する Go のクライアントとサーバー向けに HTTP/2 を実装しています。リクエストごとに専用のストリームを使い、応答も同じストリームで返します。HTTP/2 は複数のストリームを 1 本の TCP 接続上で多重化するため、後から送信したリクエストが先に完了することがあります。たとえば、サーバーはあるストリームでファイルを送信しながら、別のストリームでヘルスチェックに応答できます。
+## 概要
 
-Linux では、urex が既存の `io_uring` イベントループで HTTP/2 を処理します。`zh2/urex` では、`ByteStream` がデータの送受信を担い、`Driver` が接続ごとにプロトコルの処理を進めます。
+`zh2` は、移植可能なプロトコルコアと Linux 向けのネイティブバインディングを備えた Go の HTTP/2 パッケージです。
+
+リクエストとそれに対する応答は同じストリームを使います。HTTP/2 では 1 本の TCP 接続で複数のストリームを扱えるため、サーバーはファイルを送信しながらヘルスチェックに応答できます。クライアントはファイル転送の途中でも、ヘルスチェックのストリームが終了した時点で結果を利用できます。
+
+Linux では、[urex](https://code.hybscloud.com/urex) が既存の `io_uring` イベントループで HTTP/2 を処理します。`zh2/urex` では、`ByteStream` がデータの送受信を担い、`Driver` が接続ごとにプロトコルの処理を進めます。
 
 | パッケージ | 役割 |
 |---|---|
 | [`code.hybscloud.com/zh2/urex`](urex) | 接続を受け付ける場合はサーバー、自ら接続を開始する場合はクライアントとして動作します。 |
 | [`code.hybscloud.com/zh2/route`](route) | 最初のヘッダーからリクエストの宛先を読み取り、ルーティング用ミドルウェアを組み合わせます。 |
-| [`code.hybscloud.com/zh2`](docs/core.md) | 接続ごとに確保したメモリの範囲内で、フレーム処理、HPACK、フロー制御を行います。トランスポートが入力バイト列を渡し、書き込みの進捗を報告します。 |
+| [`code.hybscloud.com/zh2`](docs/core.md) | 接続ごとに確保したメモリの範囲内で、フレーム処理、HPACK によるヘッダー圧縮、フロー制御を行います。トランスポートが入力バイト列を渡し、書き込みの進捗を報告します。 |
 
 ## インストール
 
@@ -28,7 +34,31 @@ go get code.hybscloud.com/zh2/urex
 
 サーバーの例では `zh2/route` を使うため、[zh2 モジュール](go.mod)の v0.1.0 以降が必要です。
 
-既定では、urex はリングごとに 64 MiB のバッファを登録します。同一ユーザーでサーバーとクライアントを同時に動かすと、バッファ用に合計 128 MiB のメモリをロックします。終了処理中のリングの分も見込んで上限に余裕を持たせるか、[テスト用にバッファを小さくする設定](docs/native.md#registered-buffers)を使ってください。
+## ヘルスチェックの実行
+
+このリポジトリのルートディレクトリで[サンプルサーバー](examples/health/main_linux.go)を起動します。
+
+```sh
+go run ./examples/health
+```
+
+`Listening on 127.0.0.1:8080` と表示されたら、別のターミナルで同じディレクトリを開き、[クライアント](examples/health/probe_linux.go)を実行します。
+
+```sh
+go run ./examples/health -probe
+```
+
+クライアントは `HEAD /healthz 200` と表示して終了します。HTTP/2 対応の curl があれば、GET と HEAD の応答を比較できます。
+
+```sh
+curl --http2-prior-knowledge -i 'http://127.0.0.1:8080/healthz?live'
+curl --http2-prior-knowledge -I http://127.0.0.1:8080/healthz
+curl --http2-prior-knowledge -I http://127.0.0.1:8080/ping
+```
+
+`/healthz` への 2 つのリクエストには、どちらも `HTTP/2 200` が返ります。GET では本文に `ok` が含まれ、HEAD では同じヘッダーだけが返ります。`/ping` の応答は `HTTP/2 204` です。最初のターミナルで Ctrl+C を押すとサーバーが停止します。
+
+この例ではリングごとに 256 KiB の固定バッファを登録します。urex の既定値はリングあたり 64 MiB で、2 つのリングで合計 128 MiB です。キューや終了処理中のリングの分も考慮して、ロック可能なメモリに余裕を持たせてください。詳しくは[バッファの登録](docs/native.md#registered-buffers)を参照してください。
 
 以下の例では、両端があらかじめ HTTP/2 の使用を前提として平文 TCP で通信します。HTTPS には、ALPN で `h2` をネゴシエートする TLS トランスポートが別途必要です。HTTP/1.1 Upgrade とサーバープッシュには対応していません。
 
@@ -36,7 +66,7 @@ go get code.hybscloud.com/zh2/urex
 
 サーバーにはヘルスチェック用のパスが 2 つあり、どちらも GET と HEAD に対応しています。`/ping` は `204 No Content` を返します。`/healthz` は `200 OK` を返し、GET では本文が `ok\n` になります。HEAD では GET と同じヘッダーだけを返します。
 
-以下は `func serve(ctx context.Context, addr string) error` の関数本体です。`context`、`strings`、`code.hybscloud.com/urex`、`code.hybscloud.com/zh2`、`code.hybscloud.com/zh2/route` をインポートし、`code.hybscloud.com/zh2/urex` には `h2urex` という別名を付けます。
+[`serve` 関数](examples/health/main_linux.go)では、まず `route.Handler` を定義します。このハンドラーはリクエストの宛先を読み取り、同じストリームで応答を送信します。
 
 ```go
 ping := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -63,6 +93,7 @@ var handle route.Handler = func(s zh2.StreamRef, req route.Target, _ bool) {
 	case path == "/ping":
 		_, err = s.SendHeaders(ping, true)
 	default:
+		// HEAD ends with the headers. GET ends with the body.
 		head := method == "HEAD"
 		_, err = s.SendHeaders(ok, head)
 		if err == nil && !head {
@@ -73,28 +104,38 @@ var handle route.Handler = func(s zh2.StreamRef, req route.Target, _ bool) {
 		_ = s.Reset(zh2.ErrCodeInternalError)
 	}
 }
+```
 
+最後の送信でストリームの終了を示すフラグを立てます。`HEAD /healthz` では `SendHeaders` に `true` を渡します。`GET /healthz` では本文を送る `SendData` にこの値を渡します。
+
+呼び出しが成功すると入力のコピーがキューに入り、ローカルの書き込みを追跡するチケットが返ります。サーバーは `OnComplete` でチケットを返却し、コマンドスロットを解放します。
+
+次に、`serve` はハンドラーをランタイムに接続します。`h2urex` は `zh2/urex` をインポートするときの別名です。`Residents: 32` で 32 接続分の領域を確保します。各接続で複数のストリームを扱えます。コンテキスト、アドレス、ランタイムのオプションは `main` から受け取ります。
+
+```go
 core := zh2.Options{
-	OnHeaders:  handle.Wrap(nil),
-	OnComplete: func(t zh2.Ticket) { _ = t.Return() },
+	OnHeaders: handle.Wrap(nil),
+	OnComplete: func(t zh2.Ticket) {
+		// Each queued command occupies a slot until its ticket is returned.
+		if err := t.Return(); err != nil {
+			log.Print(err)
+		}
+	},
 }
 binding, err := h2urex.New(h2urex.Options{Residents: 32, Core: core})
 if err != nil {
 	return err
 }
-opts, err := binding.Configure(urex.DefaultRuntimeOptions())
+opts, err = binding.Configure(opts)
 if err != nil {
 	return err
 }
-handler := binding.Middleware()(urex.NoopHandler{})
+var events urex.ServeMux
+events.OnListen(func(context.Context, urex.Listener) {
+	fmt.Println("Listening on", addr)
+})
+handler := binding.Middleware()(&events)
 return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
-```
-
-`Residents: 32` は 32 接続分の領域を確保します。各接続では複数のストリームを扱えます。`serve(ctx, "127.0.0.1:8080")` を呼び出し、別の端末から次のリクエストを送信します。順に `HTTP/2 200` と `HTTP/2 204` が返ります。
-
-```sh
-curl --http2-prior-knowledge -i 'http://127.0.0.1:8080/healthz?live'
-curl --http2-prior-knowledge -I http://127.0.0.1:8080/ping
 ```
 
 ### ルーティングとバックプレッシャー
@@ -103,15 +144,11 @@ curl --http2-prior-knowledge -I http://127.0.0.1:8080/ping
 
 `handle.Wrap(nil)` はリクエストの最初のヘッダーを受け取ったときにだけハンドラーを呼び出します。トレーラーでは呼び出しません。宛先の確認などを行う[リクエスト用ミドルウェア](docs/native.md#routing-a-server-request)には `route.Apply` を、トランスポートのイベント処理には `urex.Apply` を使います。
 
-最後の送信でストリームの終了を示すフラグを立てます。`HEAD /healthz` では `SendHeaders` に `true` を渡します。`GET /healthz` では本文を送る `SendData` にこの値を渡します。
-
-呼び出しが成功すると入力のコピーがキューに入り、ローカルの書き込みを追跡するチケットが返ります。サーバーは `OnComplete` でチケットを返却し、コマンドスロットを解放します。
-
 この例では送信エラー時にストリームをリセットします。空きを待つ場合は `StreamRef` と、キューに入らなかったコマンドの入力を保持します。たとえば、`SendHeaders` が成功し、`SendData` が `iox.ErrWouldBlock` を返した場合は、スロットが空いてから `SendData` だけを再試行します。
 
 ## クライアント
 
-クライアントは `HEAD /healthz` を 1 回送って、先ほどのサーバーの状態を確認します。`addr` に `127.0.0.1:8080` を設定し、ステータスコードを整数に変換するために `strconv` をインポートします。HTTP と HTTPS では、エスケープしたパスと必要に応じてクエリを `:path` に指定します。
+[`probe` 関数](examples/health/probe_linux.go)は `HEAD /healthz` を 1 回送信します。`:authority` にはサーバーのアドレスを、`:path` にはエスケープ済みのパスと必要に応じてクエリ文字列を指定します。コールバックはステータスコードを名前付き戻り値 `status` に保存します。
 
 サーバーから最初の SETTINGS フレームを受け取ると、`OnReady` がリクエストを送信します。TCP 接続が拒否されると、HTTP/2 の開始前に `events.OnError` にエラーが届くことがあります。
 
@@ -122,18 +159,21 @@ request := []zh2.Header{
 	{Name: ":authority", Value: addr},
 	{Name: ":path", Value: "/healthz"},
 }
-var (
-	status       int
-	complete     bool
-	stopped      bool
-	requestErr   error
-	transportErr error
-)
+var complete bool
+var failure error
+fail := func(cause error) {
+	if !complete && failure == nil {
+		failure = cause
+	}
+}
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		_, _, requestErr = c.Request(request, true)
+		if _, _, err := c.Request(request, true); err != nil {
+			fail(err)
+		}
 	},
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
+		// The core validates :status. Copy its number before the fields expire.
 		for _, f := range fields {
 			if f.Name == ":status" {
 				if code, _ := strconv.Atoi(f.Value); code >= 200 {
@@ -144,32 +184,42 @@ client := zh2.Options{
 		}
 		complete = end
 	},
-	OnData:  func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
-	OnReset: func(zh2.StreamRef, uint32) { stopped = true },
-	OnClose: func(*zh2.Conn, error) { stopped = true },
+	OnData: func(_ zh2.StreamRef, _ zh2.DataChunk, end bool) { complete = end },
+	OnReset: func(_ zh2.StreamRef, code uint32) {
+		fail(fmt.Errorf("stream reset with code %d", code))
+	},
+	OnClose: func(_ *zh2.Conn, cause error) {
+		if cause == nil {
+			cause = io.ErrUnexpectedEOF
+		}
+		fail(cause)
+	},
 	OnComplete: func(t zh2.Ticket) {
+		// The request write can finish while the response is pending.
 		result, _ := t.Observe()
-		requestErr = result.Err
-		_ = t.Return()
+		if result.Err != nil {
+			fail(result.Err)
+		}
+		if err := t.Return(); err != nil {
+			fail(err)
+		}
 	},
 }
 var events urex.ServeMux
-events.OnError(func(_ context.Context, err error) {
-	if transportErr == nil {
-		transportErr = err
-	}
-})
+events.OnError(func(_ context.Context, err error) { fail(err) })
 ```
-
-1. `h2urex.New(h2urex.Options{Residents: 1, Core: client})` でバインディングを作成します。サーバーと同様に `Configure` を呼び出し、`binding.Middleware()(&events)` と設定済みのオプションを `urex.NewRuntime` に渡します。
-2. `runtime.Start(ctx)` と `runtime.Connect("tcp4", addr)` を順に呼び出し、それぞれのエラーを確認します。同じゴルーチンで、確認が終わるか期限が切れるまで `runtime.Poll()` を繰り返します。`iox.ErrWouldBlock` ではバックオフし、ポーリングがエラーで終了した場合はその原因を報告します。
-3. ポーリングのたびに、まず `complete` を確認します。真なら、すでに接続が閉じていても `status` を読み取ります。偽なら、`requestErr != nil`、`transportErr != nil`、`stopped` のいずれかが成り立った時点で確認を打ち切ります。同じゴルーチンでランタイムを終了します。
 
 期待する結果は `status == 200` です。クライアントは `103 Early Hints` などの情報応答を読み飛ばし、最終応答のステータスコードを記録します。最終応答のヘッダー、空の DATA フレーム、またはトレーラーで `END_STREAM` を受け取った時点で応答が完了します。
 
+クライアントは `h2urex.New(h2urex.Options{Residents: 1, Core: client})` で 1 接続分の領域を確保します。`Configure` の呼び出し後、`binding.Middleware()(&events)` と設定済みのオプションを `urex.NewRuntime` に渡します。
+
+1 つのゴルーチンが `Start`、`Connect` の順に呼び出し、チェックが完了するか 5 秒の期限に達するまで `Poll` を繰り返します。`Poll` から戻るたびに `failure` より先に `complete` を確認します。これにより、同じ呼び出し内で応答が完了した後に接続が閉じても結果が残ります。
+
+待機中にポーリングを繰り返し続けないよう、クライアントは [iox](https://code.hybscloud.com/iox) の `Backoff` を使います。`iox.ErrWouldBlock` が返ったら `Wait` を、進捗があれば `Reset` を呼び出します。`Shutdown` も同じゴルーチンで実行します。
+
 ### 接続の共有
 
-この例で扱うリクエストは 1 件だけです。複数のリクエストを並行して処理するときは、ストリームごとに状態を管理します。相手から応答が届く前にローカルの書き込みが完了することがあるため、`Request` は成功時に 2 つのハンドルを返します。
+ローカルの書き込みが完了するのは、相手から応答が届く前の場合も後の場合もあります。複数のリクエストで接続を共有するときは、`Request` が成功時に返す 2 つのハンドルをリクエストごとに保持します。
 
 | ハンドル | 用途 |
 |---|---|
@@ -178,7 +228,9 @@ events.OnError(func(_ context.Context, err error) {
 
 ランタイムは `*zh2.Conn` を別の接続に再利用することがあります。後で元の接続にリクエストを送るには、`OnReady` で `binding.Endpoint(c)` が返すエンドポイントを保存し、`binding.Request` に渡します。
 
-[2 件のリクエストを扱う例](docs/native.md#waiting-for-a-response)では、`sess` と `kont` を使い、呼び出し元ごとに独立して処理を中断します。`cove` が再開の可否を確認し、`tempo` が各ストリームの結果を記録し、`takt` が待機中の処理を進めます。
+[2 つのリクエストを送る例](docs/native.md#waiting-for-a-response)では、サーバーが同時に開けるストリームを 1 本に制限しています。`HEAD /left` のチケットを返却すると、クライアントに 1 つしかないコマンドスロットが空きます。それでも `200` を受信しただけでは、`HEAD /right` を送る `Request` は `iox.ErrWouldBlock` を返します。空の DATA フレームで最初のストリームが終了すると、再試行が成功します。
+
+各呼び出し元は [sess](https://code.hybscloud.com/sess) で送信と受信を記述します。[kont](https://code.hybscloud.com/kont) は待機中の送信を保持し、[cove](https://code.hybscloud.com/cove) は試行のたびに実行の許可を確認します。[tempo](https://code.hybscloud.com/tempo) がストリームごとに結果を記録し、[takt](https://code.hybscloud.com/takt) が対応する呼び出し元の処理を再開します。
 
 ## 接続のライフサイクル
 
@@ -207,15 +259,19 @@ urex のバインディングがコアを自動的に駆動します。独自の
 モジュールのルートでポータブルな部分をテストします。
 
 ```sh
-go test -count=1 . ./route ./internal/slots
+go test -count=1 -timeout=120s . ./route ./internal/slots
 ```
 
 `io_uring` とループバックが使える Linux では、データ競合の検出を有効にしてすべてのテストを実行します。
 
 ```sh
-go test -race -count=1 ./...
+go test -race -count=1 -timeout=120s ./...
 ```
 
 バインディングは出力を urex が所有するバッファにコピーします。接続の初期化コストと確立済み接続でのやり取りのコストは分けて測定してください。[テストガイド](agents/verification.md) · [ベンチマークとメモリ割り当て](docs/performance.md)
 
-[クライアントとサーバーの例](urex/example_test.go) · [urex ハンドラーを HTTP/2 に対応させる](docs/migration.md) · [開発ガイド](AGENTS.md)
+[クライアントとサーバーの例](urex/example_test.go) · [urex ハンドラーを HTTP/2 に対応させる](docs/migration.md) · [利用ガイド](AGENTS.md)
+
+## ライセンス
+
+[MIT](LICENSE) · ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

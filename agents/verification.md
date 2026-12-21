@@ -1,20 +1,32 @@
 # Verification
 
-From the module directory, run the portable core, routing and slot index tests with standard Go 1.27 or later.
+From the module root with Go 1.27 or later, run the [request example](../engine_example_test.go) without a socket. It checks that the caller can reuse the headers immediately, the write is still pending and aborting the connection leaves a ticket to return.
 
 ```sh
-go test -count=1 . ./route ./internal/slots
+go test -count=1 -timeout=120s -run '^ExampleConn_Request$' -v .
 ```
 
-On Linux 6.18 or later with io_uring and loopback available, run the core, request routing and native binding together.
+For the portable core, routing and slot index tests, run the following command.
+
+```sh
+go test -count=1 -timeout=120s . ./route ./internal/slots
+```
+
+On Linux 6.18 or later with `io_uring` and loopback, [run the health check](../README.md#run-the-health-check). The [two-request test](../urex/response_session_test.go) checks that returning a ticket can free a command slot while the peer still limits the connection to one open stream.
+
+```sh
+go test -count=1 -timeout=120s -run '^TestNativeResponseSessions$/^peer_limit_after_ticket_return$' -v ./urex
+```
+
+Run the full suite on the same host.
 
 ```sh
 go vet ./...
-go test -count=1 ./...
-go test -race -count=1 ./...
+go test -count=1 -timeout=120s ./...
+go test -race -count=1 -timeout=120s ./...
 ```
 
-For parser changes, run the input fuzzer with `go test -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s .`.
+For parser changes, run the input fuzzer with `go test -timeout=120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s .`.
 
 CI runs normal and race binaries on Linux/amd64 and Linux/arm64 with Go 1.27.x and the current stable Go release. The amd64 job on Go 1.27.x also collects coverage from each test package. The portable job cross-builds the Linux targets and the portable packages for Windows/amd64 and Darwin/arm64. [CI workflow](../.github/workflows/ci.yml) · [Performance checks](../docs/performance.md)
 

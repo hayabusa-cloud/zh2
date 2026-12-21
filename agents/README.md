@@ -1,13 +1,25 @@
 # Connection invariants
 
-- **Admission.** `Request`, `SendHeaders` and `SendData` accept a whole command or none of it. On `iox.ErrWouldBlock`, retry when capacity returns. On success the core has copied the arguments. Observe the ticket and return it once complete.
-- **Input.** Consume the byte count from `Conn.Input` even on error. Check `Conn.Closed()` after callbacks that can abort. Stop parsing on closure. On `iox.ErrMore`, keep the unread suffix for the next turn. On `iox.ErrWouldBlock`, wait for more bytes.
-- **Receive order.** Use the first byte of each frame to check its size limit, SETTINGS acknowledgments, stream openings and receive credit. Keep the Extended CONNECT decision from the opening HEADERS through the last CONTINUATION.
-- **Field blocks.** Keep HEADERS and CONTINUATION contiguous on one stream through END_HEADERS. Each direction has a connection-wide HPACK table. Decode a complete block even when stream policy suppresses delivery. Later streams can reference its entries.
-- **Output and credit.** Check `Output.Ready` before transport submission. On admission, call `Accept` or use `AcceptAfterInput` with the total unread byte count. DATA charges both flow-control windows once for its full payload, including padding. After transport release, call `Advance` with the exact written prefix and error. Retry only the unwritten suffix after a partial write with `iox.ErrWouldBlock`.
-- **Routing.** Select once on the server opening. Delegate once or handle the request. Match later events by `StreamRef` and retry only the refused command. [Request middleware](../docs/native.md#routing-a-server-request)
-- **Borrows.** Copy any header names and values that must outlive `OnHeaders`. For DATA needed after `OnData`, call `DataChunk.Retain` during the callback. Return the loan once, even after reset or connection closure.
-- **CONNECT.** The server opens the tunnel when the core accepts its successful response headers for output. The client opens it when the core receives and validates those headers.
-- **Native identity and shutdown.** For deferred requests, save the endpoint from `Binding.Endpoint` in `OnReady` and use `Binding.Request`. A later connection can reuse the core address. Drive `Conn.Drain` before graceful runtime shutdown. Reuse the core only when `Conn.Retired` reports that outstanding output, callback borrows, tickets, loans and any close notification have settled.
+## Handling a request
+
+- Route the initial server headers once. Handle the request or delegate once during the callback. Match subsequent events by the full `StreamRef`. [Request middleware](../docs/native.md#routing-a-server-request)
+- `Request`, `SendHeaders` and `SendData` copy the entire command on success. On `iox.ErrWouldBlock`, keep the refused input. If only DATA was refused, retry only `SendData`. For a blocked request, recheck capacity on the next wake.
+- Observe each completed ticket and return it once. This frees a command slot. The peer’s stream limit can still prevent another request. [Two callers sharing a connection](../docs/native.md#waiting-for-a-response)
+- Copy header names and values you keep past `OnHeaders`. A successful `DataChunk.Retain` during `OnData` copies the bytes and holds flow-control credit. Return each loan once, even after reset or connection closure.
+- A CONNECT tunnel opens on the server when the core accepts its successful response headers for output and on the client when it validates them.
+
+## Driving a transport
+
+[zh2/urex](../docs/native.md) handles these steps. For a custom transport, follow the [binding algorithm](../docs/core.md#binding-algorithm).
+
+- Consume `p[:n]` from `Conn.Input` even on error. Stop parsing if a callback closed the connection. While open, keep `p[n:]` for another turn on `iox.ErrMore` and wait for more bytes on `iox.ErrWouldBlock`.
+- Recheck `Output.Ready` before each submission. On acceptance, call `Accept` or pass the total unread peer byte count to `AcceptAfterInput`. DATA charges both windows once for its entire payload, including padding.
+- After transport release, call `Advance(n, err)` with the exact wire byte count and error. If it returns `iox.ErrWouldBlock`, reacquire `Output.Bytes()` for the remaining suffix.
+
+The core uses the first byte of each frame to check size limits, SETTINGS acknowledgments, stream openings and receive credit. It preserves the Extended CONNECT decision through the last CONTINUATION. Keep HEADERS and CONTINUATION contiguous through END_HEADERS. Each direction shares one HPACK table across streams, so the core decodes field blocks even when policy suppresses delivery.
+
+## Ending a connection
+
+Call `Conn.Drain` before [graceful runtime shutdown](../docs/native.md#shutdown). Keep processing completions and returning tickets and loans. Reuse a core only when `Conn.Retired()` confirms that output, callback borrows, tickets, loans and close notifications have settled.
 
 [Core contract](../docs/core.md) · [Native binding](../docs/native.md) · [Tests](verification.md)
