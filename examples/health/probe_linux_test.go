@@ -15,11 +15,35 @@ import (
 	"testing"
 	"time"
 
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
 	"code.hybscloud.com/zh2"
 	health "code.hybscloud.com/zh2/examples/health"
 )
+
+func TestProbeConnectionRefused(t *testing.T) {
+	// Hold the port without listening so another process cannot accept the probe.
+	s, err := sock.NewNetTCPSocket(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := sock.GetSockname(s.FD())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	status, err := health.Probe(ctx, sock.SockaddrToTCPAddr(addr).String(), loopbackOptions())
+	if status != 0 || !errors.Is(err, zcall.Errno(zcall.ECONNREFUSED)) {
+		t.Fatalf("status=%d err=%v, want 0 and connection refused", status, err)
+	}
+}
 
 func TestProbeWaitsForStreamCapacity(t *testing.T) {
 	t.Run("complete", func(t *testing.T) {
@@ -46,6 +70,34 @@ func TestProbeWaitsForStreamCapacity(t *testing.T) {
 			t.Fatalf("canceled before admission: %v", p.err)
 		}
 	})
+	t.Run("header limit", func(t *testing.T) {
+		p := startBlockedProbe(t)
+		// The same SETTINGS frame opens a slot and rules out this request.
+		p.send(zh2.FrameSettings, 0, 0, zh2.EncodeSettings([]zh2.Setting{
+			{ID: zh2.SettingsMaxConcurrentStreams, Value: 1},
+			{ID: zh2.SettingsMaxHeaderListSize, Value: 1},
+		}))
+		<-p.done
+		if p.status != 0 || !errors.Is(p.err, zh2.ErrCapacity) {
+			t.Fatalf("status=%d err=%v, want 0 and ErrCapacity", p.status, p.err)
+		}
+		// The SETTINGS acknowledgment may reach the wire before shutdown.
+		var ack [9]byte
+		zh2.EncodeFrame(ack[:], zh2.FrameSettings, zh2.FlagACK, 0, nil)
+		got, err := io.ReadAll(io.LimitReader(p.conn, int64(len(ack)+1)))
+		if err != nil || len(got) != 0 && !bytes.Equal(got, ack[:]) {
+			t.Fatalf("output after rejection = %x, %v", got, err)
+		}
+	})
+}
+
+func loopbackOptions() urex.RuntimeOptions {
+	opts := urex.DefaultRuntimeOptions()
+	opts.Options = append(opts.Options, func(o *uring.Options) {
+		o.LockedBufferMem = 256 << 10
+		o.ReadBufferNum = 2
+	})
+	return opts
 }
 
 type probePeer struct {
@@ -63,17 +115,12 @@ func startBlockedProbe(t *testing.T) *probePeer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := urex.DefaultRuntimeOptions()
-	opts.Options = append(opts.Options, func(o *uring.Options) {
-		o.LockedBufferMem = 256 << 10
-		o.ReadBufferNum = 2
-	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	p := &probePeer{t: t, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(p.done)
 		defer ln.Close()
-		p.status, p.err = health.Probe(ctx, ln.Addr().String(), opts)
+		p.status, p.err = health.Probe(ctx, ln.Addr().String(), loopbackOptions())
 	}()
 	t.Cleanup(func() {
 		cancel()

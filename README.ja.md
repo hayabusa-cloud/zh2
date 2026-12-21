@@ -66,7 +66,19 @@ curl --http2-prior-knowledge -I http://127.0.0.1:8080/ping
 
 サーバーにはヘルスチェック用のパスが 2 つあり、どちらも GET と HEAD に対応しています。`/ping` は `204 No Content` を返します。`/healthz` は `200 OK` を返し、GET では本文が `ok\n` になります。HEAD では GET と同じヘッダーだけを返します。
 
-[`serve` 関数](examples/health/main_linux.go)では、まず `route.Handler` を定義します。このハンドラーはリクエストの宛先を読み取り、同じストリームで応答を送信します。
+`serve` は、サーバーが接続の待ち受けを開始したときにアドレスを表示するコールバックを登録し、イベントハンドラーを `serveHTTP2` に渡します。
+
+```go
+func serve(ctx context.Context, addr string, opts urex.RuntimeOptions) error {
+	var events urex.ServeMux
+	events.OnListen(func(context.Context, urex.Listener) {
+		fmt.Println("Listening on", addr)
+	})
+	return serveHTTP2(ctx, addr, opts, &events)
+}
+```
+
+[`serveHTTP2` 関数](examples/health/main_linux.go)では、まず `route.Handler` を定義します。このハンドラーはリクエストの宛先を読み取り、同じストリームで応答を送信します。
 
 ```go
 ping := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -110,7 +122,7 @@ var handle route.Handler = func(s zh2.StreamRef, req route.Target, _ bool) {
 
 呼び出しが成功すると入力のコピーがキューに入り、ローカルの書き込みを追跡するチケットが返ります。サーバーは `OnComplete` でチケットを返却し、コマンドスロットを解放します。
 
-次に、`serve` はハンドラーをランタイムに接続します。`h2urex` は `zh2/urex` をインポートするときの別名です。`Residents: 32` で 32 接続分の領域を確保します。各接続で複数のストリームを扱えます。コンテキスト、アドレス、ランタイムのオプションは `main` から受け取ります。
+次に、`serveHTTP2` はハンドラーをランタイムに接続します。`h2urex` は `zh2/urex` をインポートするときの別名です。`Residents: 32` で 32 接続分の領域を確保します。各接続で複数のストリームを扱えます。コンテキスト、アドレス、ランタイムのオプションは `main` から受け取ります。
 
 ```go
 core := zh2.Options{
@@ -130,11 +142,7 @@ opts, err = binding.Configure(opts)
 if err != nil {
 	return err
 }
-var events urex.ServeMux
-events.OnListen(func(context.Context, urex.Listener) {
-	fmt.Println("Listening on", addr)
-})
-handler := binding.Middleware()(&events)
+handler := binding.Middleware()(events)
 return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 ```
 
@@ -171,11 +179,9 @@ var endpoint urex.Endpoint
 var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		endpoint, pending = binding.Endpoint(c)
-		if !pending {
-			fail(zh2.ErrStale)
-		}
-		wake = true
+		// Request checks the saved endpoint on every attempt.
+		endpoint, _ = binding.Endpoint(c)
+		pending, wake = true, true
 	},
 	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {

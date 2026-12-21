@@ -66,7 +66,19 @@ curl --http2-prior-knowledge -I http://127.0.0.1:8080/ping
 
 服务端提供两个健康检查接口，都支持 GET 和 HEAD。`/ping` 返回 `204 No Content`。`/healthz` 返回 `200 OK`，GET 的响应正文为 `ok\n`，HEAD 只返回相同的响应首部。
 
-[`serve` 函数](examples/health/main_linux.go)首先定义一个 `route.Handler`。它读取请求目标，并在同一个流上发送响应。
+`serve` 注册一个回调，在服务端开始监听时打印地址，并将事件处理器传给 `serveHTTP2`。
+
+```go
+func serve(ctx context.Context, addr string, opts urex.RuntimeOptions) error {
+	var events urex.ServeMux
+	events.OnListen(func(context.Context, urex.Listener) {
+		fmt.Println("Listening on", addr)
+	})
+	return serveHTTP2(ctx, addr, opts, &events)
+}
+```
+
+[`serveHTTP2` 函数](examples/health/main_linux.go)首先定义一个 `route.Handler`。它读取请求目标，并在同一个流上发送响应。
 
 ```go
 ping := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -110,7 +122,7 @@ var handle route.Handler = func(s zh2.StreamRef, req route.Target, _ bool) {
 
 每次调用成功后，输入的副本就已入队，返回的票据用于跟踪本地写入。服务端在 `OnComplete` 中归还每张票据，释放对应的命令槽位。
 
-接下来，`serve` 将处理函数接入运行时。`h2urex` 是导入 `zh2/urex` 时使用的别名。`Residents: 32` 为 32 条连接预留空间，每条连接可以承载多个流。`main` 提供上下文、地址和运行时选项。
+接下来，`serveHTTP2` 将处理函数接入运行时。`h2urex` 是导入 `zh2/urex` 时使用的别名。`Residents: 32` 为 32 条连接预留空间，每条连接可以承载多个流。`main` 提供上下文、地址和运行时选项。
 
 ```go
 core := zh2.Options{
@@ -130,11 +142,7 @@ opts, err = binding.Configure(opts)
 if err != nil {
 	return err
 }
-var events urex.ServeMux
-events.OnListen(func(context.Context, urex.Listener) {
-	fmt.Println("Listening on", addr)
-})
-handler := binding.Middleware()(&events)
+handler := binding.Middleware()(events)
 return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 ```
 
@@ -171,11 +179,9 @@ var endpoint urex.Endpoint
 var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		endpoint, pending = binding.Endpoint(c)
-		if !pending {
-			fail(zh2.ErrStale)
-		}
-		wake = true
+		// Request checks the saved endpoint on every attempt.
+		endpoint, _ = binding.Endpoint(c)
+		pending, wake = true, true
 	},
 	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {

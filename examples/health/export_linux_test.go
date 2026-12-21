@@ -6,4 +6,8 @@
 
 package main
 
-var Probe = probe
+var (
+	Probe      = probe
+	Serve      = serve
+	ServeHTTP2 = serveHTTP2
+)

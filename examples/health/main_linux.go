@@ -58,6 +58,14 @@ func main() {
 }
 
 func serve(ctx context.Context, addr string, opts urex.RuntimeOptions) error {
+	var events urex.ServeMux
+	events.OnListen(func(context.Context, urex.Listener) {
+		fmt.Println("Listening on", addr)
+	})
+	return serveHTTP2(ctx, addr, opts, &events)
+}
+
+func serveHTTP2(ctx context.Context, addr string, opts urex.RuntimeOptions, events urex.Handler) error {
 	ping := []zh2.Header{{Name: ":status", Value: "204"}}
 	ok := []zh2.Header{
 		{Name: ":status", Value: "200"},
@@ -111,10 +119,6 @@ func serve(ctx context.Context, addr string, opts urex.RuntimeOptions) error {
 	if err != nil {
 		return err
 	}
-	var events urex.ServeMux
-	events.OnListen(func(context.Context, urex.Listener) {
-		fmt.Println("Listening on", addr)
-	})
-	handler := binding.Middleware()(&events)
+	handler := binding.Middleware()(events)
 	return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 }

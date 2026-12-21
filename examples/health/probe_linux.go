@@ -40,11 +40,9 @@ func probe(ctx context.Context, addr string, opts urex.RuntimeOptions) (status i
 	var pending, wake bool
 	client := zh2.Options{
 		OnReady: func(c *zh2.Conn) {
-			endpoint, pending = binding.Endpoint(c)
-			if !pending {
-				fail(zh2.ErrStale)
-			}
-			wake = true
+			// Request checks the saved endpoint on every attempt.
+			endpoint, _ = binding.Endpoint(c)
+			pending, wake = true, true
 		},
 		Wake: func() { wake = true },
 		OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
