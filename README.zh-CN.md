@@ -150,7 +150,7 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 
 [`probe` 函数](examples/health/probe_linux.go)发送一个 `HEAD /healthz` 请求。`:authority` 是服务端地址，`:path` 包含转义后的路径和可选的查询字符串。回调把状态码保存到函数的具名返回值 `status` 中。
 
-收到服务端的首个 SETTINGS 帧后，`OnReady` 提交请求。如果 TCP 连接遭到拒绝，`events.OnError` 可能在 HTTP/2 启动前就收到错误。
+收到服务端的首个 SETTINGS 帧后，`OnReady` 保存端点，通知事件循环尝试提交请求。如果 TCP 连接遭到拒绝，`events.OnError` 可能在 HTTP/2 启动前就收到错误。
 
 ```go
 request := []zh2.Header{
@@ -166,12 +166,18 @@ fail := func(cause error) {
 		failure = cause
 	}
 }
+var binding *h2urex.Binding
+var endpoint urex.Endpoint
+var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		if _, _, err := c.Request(request, true); err != nil {
-			fail(err)
+		endpoint, pending = binding.Endpoint(c)
+		if !pending {
+			fail(zh2.ErrStale)
 		}
+		wake = true
 	},
+	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
 		// The core validates :status. Copy its number before the fields expire.
 		for _, f := range fields {
@@ -215,7 +221,22 @@ events.OnError(func(_ context.Context, err error) { fail(err) })
 
 同一个 goroutine 依次调用 `Start` 和 `Connect`，然后反复调用 `Poll`，直到检查结束或超过五秒的时限。每轮先检查 `complete`，再检查 `failure`。即使连接在同一轮中随后关闭，也能保留完整的响应。
 
-为避免空闲时持续轮询，客户端使用 [iox](https://code.hybscloud.com/iox) 的 `Backoff`。遇到 `iox.ErrWouldBlock` 时调用 `Wait`，有进展时调用 `Reset`。最后由同一个 goroutine 调用 `Shutdown`。
+服务端可以暂时将并发流上限设为零。如果 `binding.Request` 返回 `iox.ErrWouldBlock`，客户端会保留待提交的请求，等 `Wake` 通知事件循环重试。请求一旦被接受，后续唤醒就不会重复提交。
+
+```go
+if pending && wake {
+	// A wake permits one attempt. Only admission consumes the request.
+	wake = false
+	_, _, err := binding.Request(endpoint, request, true)
+	if err == nil {
+		pending = false
+	} else if !iox.IsWouldBlock(err) {
+		return 0, err
+	}
+}
+```
+
+当 `Poll` 返回 `iox.ErrWouldBlock` 时，客户端调用 [iox](https://code.hybscloud.com/iox) 的 `Backoff.Wait`，避免空转。有进展时调用 `Reset`。最后由同一个 goroutine 调用 `Shutdown`。
 
 ### 共享连接
 

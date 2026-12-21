@@ -150,7 +150,7 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 
 [`probe` 関数](examples/health/probe_linux.go)は `HEAD /healthz` を 1 回送信します。`:authority` にはサーバーのアドレスを、`:path` にはエスケープ済みのパスと必要に応じてクエリ文字列を指定します。コールバックはステータスコードを名前付き戻り値 `status` に保存します。
 
-サーバーから最初の SETTINGS フレームを受け取ると、`OnReady` がリクエストを送信します。TCP 接続が拒否されると、HTTP/2 の開始前に `events.OnError` にエラーが届くことがあります。
+サーバーから最初の SETTINGS フレームを受け取ると、`OnReady` がエンドポイントを保存し、イベントループに最初の送信を促します。TCP 接続が拒否されると、HTTP/2 の開始前に `events.OnError` にエラーが届くことがあります。
 
 ```go
 request := []zh2.Header{
@@ -166,12 +166,18 @@ fail := func(cause error) {
 		failure = cause
 	}
 }
+var binding *h2urex.Binding
+var endpoint urex.Endpoint
+var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		if _, _, err := c.Request(request, true); err != nil {
-			fail(err)
+		endpoint, pending = binding.Endpoint(c)
+		if !pending {
+			fail(zh2.ErrStale)
 		}
+		wake = true
 	},
+	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
 		// The core validates :status. Copy its number before the fields expire.
 		for _, f := range fields {
@@ -215,7 +221,22 @@ events.OnError(func(_ context.Context, err error) { fail(err) })
 
 1 つのゴルーチンが `Start`、`Connect` の順に呼び出し、チェックが完了するか 5 秒の期限に達するまで `Poll` を繰り返します。`Poll` から戻るたびに `failure` より先に `complete` を確認します。これにより、同じ呼び出し内で応答が完了した後に接続が閉じても結果が残ります。
 
-待機中にポーリングを繰り返し続けないよう、クライアントは [iox](https://code.hybscloud.com/iox) の `Backoff` を使います。`iox.ErrWouldBlock` が返ったら `Wait` を、進捗があれば `Reset` を呼び出します。`Shutdown` も同じゴルーチンで実行します。
+サーバーは同時に開けるストリーム数の上限を一時的に 0 に設定できます。`binding.Request` が `iox.ErrWouldBlock` を返すと、クライアントはリクエストを保留し、`Wake` の通知を受けたイベントループが再試行します。リクエストが受理された後は、次の通知が届いても再送しません。
+
+```go
+if pending && wake {
+	// A wake permits one attempt. Only admission consumes the request.
+	wake = false
+	_, _, err := binding.Request(endpoint, request, true)
+	if err == nil {
+		pending = false
+	} else if !iox.IsWouldBlock(err) {
+		return 0, err
+	}
+}
+```
+
+`Poll` が `iox.ErrWouldBlock` を返したら、クライアントは [iox](https://code.hybscloud.com/iox) の `Backoff.Wait` を呼び出して空回りを防ぎます。処理が進んだら `Reset` を呼び出します。`Shutdown` も同じゴルーチンで実行します。
 
 ### 接続の共有
 

@@ -150,7 +150,7 @@ Dans cet exemple, le serveur réinitialise le flux en cas d’erreur d’envoi. 
 
 La [fonction `probe`](examples/health/probe_linux.go) envoie une seule requête `HEAD /healthz`. Le champ `:authority` contient l’adresse du serveur. Le champ `:path` contient le chemin avec ses séquences d’échappement et, le cas échéant, la chaîne de requête. Les fonctions de rappel enregistrent le code de statut dans `status`, la valeur de retour nommée de `probe`.
 
-`OnReady` soumet la requête dès réception de la première trame SETTINGS du serveur. En cas de refus de la connexion TCP, `events.OnError` peut signaler l’erreur avant le démarrage de HTTP/2.
+À la réception de la première trame SETTINGS du serveur, `OnReady` conserve le point de terminaison et programme la première tentative. En cas de refus de la connexion TCP, `events.OnError` peut signaler l’erreur avant le démarrage de HTTP/2.
 
 ```go
 request := []zh2.Header{
@@ -166,12 +166,18 @@ fail := func(cause error) {
 		failure = cause
 	}
 }
+var binding *h2urex.Binding
+var endpoint urex.Endpoint
+var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		if _, _, err := c.Request(request, true); err != nil {
-			fail(err)
+		endpoint, pending = binding.Endpoint(c)
+		if !pending {
+			fail(zh2.ErrStale)
 		}
+		wake = true
 	},
+	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
 		// The core validates :status. Copy its number before the fields expire.
 		for _, f := range fields {
@@ -215,7 +221,22 @@ Le client réserve de la place pour une connexion avec `h2urex.New(h2urex.Option
 
 Une même goroutine appelle `Start` puis `Connect` et répète `Poll` jusqu’à la fin de la vérification ou l’expiration du délai de cinq secondes. Au retour de `Poll`, le client vérifie `complete` avant `failure`. Il conserve ainsi la réponse complète même si la connexion s’est fermée ensuite au cours du même appel.
 
-Pour éviter d’interroger la boucle en continu quand elle est inactive, le client utilise `Backoff` d’[iox](https://code.hybscloud.com/iox). Il appelle `Wait` en cas de `iox.ErrWouldBlock` et `Reset` dès que le traitement progresse. La même goroutine appelle `Shutdown`.
+Le serveur peut temporairement fixer à zéro le nombre de flux simultanés. Si `binding.Request` renvoie `iox.ErrWouldBlock`, la requête reste en attente. `Wake` invite la boucle à réessayer. Une fois la requête acceptée, les notifications suivantes ne provoquent aucun nouvel envoi.
+
+```go
+if pending && wake {
+	// A wake permits one attempt. Only admission consumes the request.
+	wake = false
+	_, _, err := binding.Request(endpoint, request, true)
+	if err == nil {
+		pending = false
+	} else if !iox.IsWouldBlock(err) {
+		return 0, err
+	}
+}
+```
+
+Lorsque `Poll` renvoie `iox.ErrWouldBlock`, le client appelle `Wait` sur un `Backoff` d’[iox](https://code.hybscloud.com/iox) pour éviter l’attente active. Il appelle `Reset` dès que le traitement progresse. La même goroutine appelle `Shutdown`.
 
 ### Partage d’une connexion
 

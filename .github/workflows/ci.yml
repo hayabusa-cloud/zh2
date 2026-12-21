@@ -92,6 +92,6 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           use_oidc: true
-          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/route.out,${{ runner.temp }}/zh2-results/slots.out,${{ runner.temp }}/zh2-results/urex.out
+          files: ${{ runner.temp }}/zh2-results/zh2.out,${{ runner.temp }}/zh2-results/route.out,${{ runner.temp }}/zh2-results/slots.out,${{ runner.temp }}/zh2-results/urex.out,${{ runner.temp }}/zh2-results/health.out
           disable_search: true
           fail_ci_if_error: true

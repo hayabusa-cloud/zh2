@@ -35,12 +35,18 @@ func probe(ctx context.Context, addr string, opts urex.RuntimeOptions) (status i
 			failure = cause
 		}
 	}
+	var binding *h2urex.Binding
+	var endpoint urex.Endpoint
+	var pending, wake bool
 	client := zh2.Options{
 		OnReady: func(c *zh2.Conn) {
-			if _, _, err := c.Request(request, true); err != nil {
-				fail(err)
+			endpoint, pending = binding.Endpoint(c)
+			if !pending {
+				fail(zh2.ErrStale)
 			}
+			wake = true
 		},
+		Wake: func() { wake = true },
 		OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
 			// The core validates :status. Copy its number before the fields expire.
 			for _, f := range fields {
@@ -77,7 +83,7 @@ func probe(ctx context.Context, addr string, opts urex.RuntimeOptions) (status i
 	var events urex.ServeMux
 	events.OnError(func(_ context.Context, err error) { fail(err) })
 
-	binding, err := h2urex.New(h2urex.Options{Residents: 1, Core: client})
+	binding, err = h2urex.New(h2urex.Options{Residents: 1, Core: client})
 	if err != nil {
 		return 0, err
 	}
@@ -101,6 +107,16 @@ func probe(ctx context.Context, addr string, opts urex.RuntimeOptions) (status i
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
+		}
+		if pending && wake {
+			// A wake permits one attempt. Only admission consumes the request.
+			wake = false
+			_, _, err := binding.Request(endpoint, request, true)
+			if err == nil {
+				pending = false
+			} else if !iox.IsWouldBlock(err) {
+				return 0, err
+			}
 		}
 		err := rt.Poll()
 		// A later close in the same poll leaves a complete response intact.
