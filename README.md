@@ -66,7 +66,19 @@ The examples start HTTP/2 directly over cleartext TCP (prior knowledge). HTTPS r
 
 The server accepts GET and HEAD on two health check endpoints. `/ping` returns `204 No Content`. `/healthz` returns `200 OK` with the body `ok\n` for GET and the same headers without a body for HEAD.
 
-The [`serve` function](examples/health/main_linux.go) starts by defining a `route.Handler`. It reads the request target and sends the response on the same stream.
+`serve` registers a callback that prints the address when the server starts listening. It passes the event handler to `serveHTTP2`.
+
+```go
+func serve(ctx context.Context, addr string, opts urex.RuntimeOptions) error {
+	var events urex.ServeMux
+	events.OnListen(func(context.Context, urex.Listener) {
+		fmt.Println("Listening on", addr)
+	})
+	return serveHTTP2(ctx, addr, opts, &events)
+}
+```
+
+The [`serveHTTP2` function](examples/health/main_linux.go) starts by defining a `route.Handler`. It reads the request target and sends the response on the same stream.
 
 ```go
 ping := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -110,7 +122,7 @@ The last send sets the end-of-stream flag. For `HEAD /healthz`, pass `true` to `
 
 Each successful call queues a copy of its input and returns a ticket for the local write. The server returns each ticket in `OnComplete` to free the command slot.
 
-The rest of `serve` connects the handler to the runtime. `h2urex` is the import alias for `zh2/urex`. `Residents: 32` reserves space for 32 connections, each with its own streams. `main` supplies the context, address and runtime options.
+The rest of `serveHTTP2` connects the handler to the runtime. `h2urex` is the import alias for `zh2/urex`. `Residents: 32` reserves space for 32 connections, each with its own streams. `main` supplies the context, address and runtime options.
 
 ```go
 core := zh2.Options{
@@ -130,11 +142,7 @@ opts, err = binding.Configure(opts)
 if err != nil {
 	return err
 }
-var events urex.ServeMux
-events.OnListen(func(context.Context, urex.Listener) {
-	fmt.Println("Listening on", addr)
-})
-handler := binding.Middleware()(&events)
+handler := binding.Middleware()(events)
 return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 ```
 
@@ -171,11 +179,9 @@ var endpoint urex.Endpoint
 var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		endpoint, pending = binding.Endpoint(c)
-		if !pending {
-			fail(zh2.ErrStale)
-		}
-		wake = true
+		// Request checks the saved endpoint on every attempt.
+		endpoint, _ = binding.Endpoint(c)
+		pending, wake = true, true
 	},
 	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {

@@ -66,7 +66,19 @@ Los ejemplos usan HTTP/2 sin cifrar sobre TCP. Ambos extremos conocen de anteman
 
 El servidor ofrece dos rutas para comprobar el estado del servicio. Ambas admiten GET y HEAD. `/ping` devuelve `204 No Content`. `/healthz` devuelve `200 OK` con el cuerpo `ok\n` para GET y las mismas cabeceras sin cuerpo para HEAD.
 
-La [función `serve`](examples/health/main_linux.go) comienza por definir un `route.Handler` que lee el destino de la solicitud y envía la respuesta por el mismo flujo.
+La función `serve` registra una función que muestra la dirección cuando el servidor comienza a escuchar. Luego pasa el manejador de eventos a `serveHTTP2`.
+
+```go
+func serve(ctx context.Context, addr string, opts urex.RuntimeOptions) error {
+	var events urex.ServeMux
+	events.OnListen(func(context.Context, urex.Listener) {
+		fmt.Println("Listening on", addr)
+	})
+	return serveHTTP2(ctx, addr, opts, &events)
+}
+```
+
+La [función `serveHTTP2`](examples/health/main_linux.go) comienza por definir un `route.Handler` que lee el destino de la solicitud y envía la respuesta por el mismo flujo.
 
 ```go
 ping := []zh2.Header{{Name: ":status", Value: "204"}}
@@ -110,7 +122,7 @@ El último envío marca el fin del flujo. Para `HEAD /healthz`, pase `true` a `S
 
 Cada llamada que tiene éxito pone en cola una copia de los datos y devuelve un comprobante de la escritura local. El servidor devuelve cada comprobante en `OnComplete` para liberar el espacio que ocupa el comando.
 
-A continuación, `serve` conecta el manejador con el entorno de ejecución. El alias `h2urex` identifica el paquete `zh2/urex`. Con `Residents: 32` se reserva espacio para 32 conexiones, cada una con sus propios flujos. La función `main` proporciona el contexto, la dirección y las opciones de ejecución.
+A continuación, `serveHTTP2` conecta el manejador con el entorno de ejecución. El alias `h2urex` identifica el paquete `zh2/urex`. Con `Residents: 32` se reserva espacio para 32 conexiones, cada una con sus propios flujos. La función `main` proporciona el contexto, la dirección y las opciones de ejecución.
 
 ```go
 core := zh2.Options{
@@ -130,11 +142,7 @@ opts, err = binding.Configure(opts)
 if err != nil {
 	return err
 }
-var events urex.ServeMux
-events.OnListen(func(context.Context, urex.Listener) {
-	fmt.Println("Listening on", addr)
-})
-handler := binding.Middleware()(&events)
+handler := binding.Middleware()(events)
 return urex.ListenAndServe(ctx, "tcp4", addr, handler, opts)
 ```
 
@@ -171,11 +179,9 @@ var endpoint urex.Endpoint
 var pending, wake bool
 client := zh2.Options{
 	OnReady: func(c *zh2.Conn) {
-		endpoint, pending = binding.Endpoint(c)
-		if !pending {
-			fail(zh2.ErrStale)
-		}
-		wake = true
+		// Request checks the saved endpoint on every attempt.
+		endpoint, _ = binding.Endpoint(c)
+		pending, wake = true, true
 	},
 	Wake: func() { wake = true },
 	OnHeaders: func(_ zh2.StreamRef, fields []zh2.Header, end bool) {
