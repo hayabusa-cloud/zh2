@@ -2,24 +2,55 @@
 
 ## Handling a request
 
-- Route the initial server headers once. Handle the request or delegate once during the callback. Match subsequent events by the full `StreamRef`. [Request middleware](../docs/native.md#routing-a-server-request)
-- `Request`, `SendHeaders` and `SendData` copy the entire command on success. On `iox.ErrWouldBlock`, keep the refused input. If only DATA was refused, retry only `SendData`. For a blocked request, recheck capacity on the next wake.
-- Observe each completed ticket and return it once. This frees a command slot. The peer’s stream limit can still prevent another request. [Two callers sharing a connection](../docs/native.md#waiting-for-a-response)
-- Copy header names and values you keep past `OnHeaders`. A successful `DataChunk.Retain` during `OnData` copies the bytes and holds flow-control credit. Return each loan once, even after reset or connection closure.
-- A CONNECT tunnel opens on the server when the core accepts its successful response headers for output and on the client when it validates them.
+The [HEAD client](../examples/health/probe_linux.go) saves the `urex.Endpoint` from `binding.Endpoint(c)` in `OnReady`. A later connection can reuse the core pointer. Call `binding.Request(endpoint, fields, true)` on the same owner to end the request with its headers.
+
+| Command result | Next action |
+|---|---|
+| `Request`, `SendHeaders` or `SendData` succeeds | Reuse your input and stop retrying. Return the ticket once `Done` is true, even if `Err` appeared earlier. |
+| `iox.ErrWouldBlock` at capacity | Keep the refused command. `OnReady` runs once. Have `Wake` schedule a recheck of all waiting requests. A wake can also signal closure. |
+| `zh2.ErrCapacity` from a size check | Check `CommandBytes` for DATA or the [local and peer header limits](../docs/core.md#capacity-and-admission). A free slot cannot raise these limits. |
+| `zh2.Options.Check` refuses admission | Preserve the error. Even `iox.ErrMore` leaves the command unaccepted. Arrange a wake if permission can change independently. |
+
+On `err == zh2.ErrStale` from `binding.Request`, check `binding.Connection(endpoint)` immediately. If still attached, the guard refused the request. Otherwise stop retrying.
+
+## Two requests, one open stream
+
+In the [HEAD example](../urex/response_session_test.go), `/left` takes the only command slot. `Request` for `/right` returns `iox.ErrWouldBlock`. Keep its `kont` suspension.
+
+1. Returning the ticket for `/left` in `OnComplete` frees the command slot. The peer allows only one open stream, so `/right` still blocks.
+2. Save the `200` status for `/left`. When empty DATA carries `END_STREAM`, retry `/right`. Recheck permission with `cove` before each attempt. Advance the `sess` send only when `Request` succeeds.
+3. Use `tempo.Both` to save each stream’s first terminal result. A stream can retire before its caller runs. With permission, use `takt.AdvanceSuspension` for the receive and `takt.Advance` for local close. The second caller can receive `204` first.
+
+[Check both waits](verification.md#native-requests) · [Handle resets, write failures and closure](../docs/native.md#waiting-for-a-response)
+
+## Send a response
+
+[Route initial server headers](../docs/native.md#routing-a-server-request) once. Handle the request or call `next` once during the callback. Match later events by the full `StreamRef`.
+
+If `SendHeaders` succeeds and `SendData` blocks, keep the `StreamRef` and body. [Wake the application driver](../urex/route_test.go) when a ticket returns, even on another stream. Recheck permission and retry only `SendData`. On reset, drop pending retries and return accepted commands’ tickets on completion.
+
+For CONNECT, use `end=false` to keep your send direction open. The server can queue tunnel DATA after admitting its 2xx headers. The client waits for validated 2xx headers.
+
+## Keep received data
+
+Copy header names and values you need past `OnHeaders`. `DataChunk.Bytes()` expires when `OnData` returns. To keep the bytes, copy them or call `Retain` during the callback.
+
+If `Retain` returns `iox.ErrWouldBlock`, consume or copy the bytes now, or return a loan you have finished reading and retry before leaving `OnData`. Each [loan](../docs/native.md#output-and-ownership) holds credit including padding. Return it once, even after reset or closure.
 
 ## Driving a transport
 
-[zh2/urex](../docs/native.md) handles these steps. For a custom transport, follow the [binding algorithm](../docs/core.md#binding-algorithm).
+The native binding handles I/O. For a [custom transport](../docs/core.md#binding-algorithm), call `Conn.Start` once connected.
 
-- Consume `p[:n]` from `Conn.Input` even on error. Stop parsing if a callback closed the connection. While open, keep `p[n:]` for another turn on `iox.ErrMore` and wait for more bytes on `iox.ErrWouldBlock`.
-- Recheck `Output.Ready` before each submission. On acceptance, call `Accept` or pass the total unread peer byte count to `AcceptAfterInput`. DATA charges both windows once for its entire payload, including padding.
-- After transport release, call `Advance(n, err)` with the exact wire byte count and error. If it returns `iox.ErrWouldBlock`, reacquire `Output.Bytes()` for the remaining suffix.
+1. Call `Conn.Input(p, quantum)` with a positive frame budget. Consume `p[:n]` even on error. Check `Closed()` before interpreting the result. While open, schedule `p[n:]` on `iox.ErrMore` and wait for input on `iox.ErrWouldBlock`. On a connection error, stop parsing and keep driving writable output through [the final GOAWAY](verification.md#portable-core).
+2. If `NextOutput` returns `iox.ErrWouldBlock`, wait for work. Check `Output.Ready` before each submission. On `(false, nil)`, call `Discard` and select again. If the transport would block, keep the output and recheck readiness when capacity returns.
+3. On transport acceptance, call `Accept` if no peer input is queued. Otherwise pass the total unread byte count to `AcceptAfterInput` and feed those bytes first. DATA charges both windows once for the full payload.
+4. After transport release, call `Advance(n, err)` with the confirmed wire count, even on error. If it returns `iox.ErrWouldBlock` while open, reacquire `Bytes()` for the [remaining suffix](verification.md#portable-core).
 
-The core uses the first byte of each frame to check size limits, SETTINGS acknowledgments, stream openings and receive credit. It preserves the Extended CONNECT decision through the last CONTINUATION. Keep HEADERS and CONTINUATION contiguous through END_HEADERS. Each direction shares one HPACK table across streams, so the core decodes field blocks even when policy suppresses delivery.
+If the transport closes its write direction, call `Conn.OutputEnd`. If it rejects a submission with a terminal error, call `Conn.Abort(err)`. In either case, or on a `Ready` error, call `Discard` only for output the transport never accepted. For accepted output, wait for release and report final progress with `Advance`.
+
+The core checks receive credit at the frame’s first byte. Keep HEADERS and CONTINUATION contiguous through END_HEADERS. Streams share [HPACK state](../docs/core.md#input-and-guards) in each direction.
 
 ## Ending a connection
 
-Call `Conn.Drain` before [graceful runtime shutdown](../docs/native.md#shutdown). Keep processing completions and returning tickets and loans. Reuse a core only when `Conn.Retired()` confirms that output, callback borrows, tickets, loans and close notifications have settled.
-
-[Core contract](../docs/core.md) · [Native binding](../docs/native.md) · [Tests](verification.md)
+- For [native shutdown](../docs/native.md#shutdown), call `Conn.Drain` with a deadline on each live connection. Poll through `OnClose`, then call `Runtime.Shutdown`. On `urex.ErrDrainTimeout`, release outstanding tickets and loans and retry shutdown on the same runtime and goroutine.
+- For a [custom transport](../docs/core.md#retirement), call `InputEnd` after feeding the last bytes at EOF. On closure, settle outstanding output and call `NotifyClosed` to deliver `OnClose`. Return tickets and loans. Reuse the core only when `Retired()` is true.
