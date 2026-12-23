@@ -1,29 +1,55 @@
 # Verification
 
-From the module root with Go 1.27 or later, run the [request example](../engine_example_test.go) without a socket. It checks that the caller can reuse the headers immediately, the write is still pending and aborting the connection leaves a ticket to return.
+Run from the module root with Go 1.27 or later.
+
+## Portable core
+
+In the [request example](../engine_example_test.go), `Released` is true while `Done` is false. After `Abort`, the ticket reports `Done` with `zh2.ErrClosed`. The [fragmentation test](../engine_regression_test.go) reuses and clears the caller’s header slices before transmission. Both peers must receive the original values.
 
 ```sh
-go test -count=1 -timeout=120s -run '^ExampleConn_Request$' -v .
+go test -count=1 -timeout=120s -v -run '^(ExampleConn_Request|TestCoreOverlappingFieldSections)$' .
 ```
 
-For the portable core, routing and slot index tests, run the following command.
+Check the [transport loop](README.md#driving-a-transport) and [loan lifetime](README.md#keep-received-data).
+
+```sh
+go test -count=1 -timeout=120s -v -run '^Test(InputAbortCause|PeerErrorGoAwayAtResponseAdmission|OutputWrappedWouldBlock|CorePaddedCreditAndLoanPressure)$' .
+```
+
+- On `iox.ErrMore`, [check `Conn.Closed()`](../engine_retirement_test.go) to distinguish a pending retry from an abort.
+- After a [peer GOAWAY with an error](../engine_goaway_test.go), discard response HEADERS the transport never accepted. If it accepted the first HEADERS, finish the field block before sending GOAWAY.
+- In the partial DATA write of `hello`, ten confirmed wire bytes cover the nine-byte frame header and `h`. The next `Bytes()` exposes `ello`.
+- In the [padding test](../engine_http_test.go), retaining `x` holds five bytes of credit, including the pad length and three padding bytes.
+
+Check [output settlement](../engine_output_end_test.go) and [connection reuse](../engine_retirement_test.go). After `OutputEnd`, an unaccepted opening needs `Discard` and accepted DATA needs a final `Advance`. With `OnClose` installed, even an aborted core waits for `NotifyClosed` as well as the last ticket and loan returns.
+
+```sh
+go test -count=1 -timeout=120s -v -run '^Test(OutputEndWithdrawsUnopenedRequests|OutputEndAccountsAcceptedData|RetirementPreservesCloseObservation|RetirementAfterMixedReturns)$' .
+```
+
+## Native requests
+
+Use Linux 6.18+ with `io_uring` and loopback. The [health check](../README.md#run-the-health-check) prints `HEAD /healthz 200`.
+
+```sh
+go test -count=1 -timeout=120s -v ./examples/health
+go test -count=1 -timeout=120s -v -run '^TestNative(ResponseSessions|RequestGuardKeepsSend|RouteRetry)$' ./urex
+go test -count=1 -timeout=120s -v -run '^TestNative(ClientFilteredConnectAndGracefulDrain|SuppressedObserversRetainDataThroughShutdown)$' ./urex
+```
+
+- The [health probe](../examples/health/probe_linux_test.go) sends one request when the peer raises the stream limit from zero to two. A reset after `200` fails the probe. A peer header limit below the request size yields `zh2.ErrCapacity` without sending HEADERS. The [server test](../examples/health/main_linux_test.go) checks both routes with Go’s HTTP/2 client.
+- With [two HEAD requests](../urex/response_session_test.go), returning the first ticket and receiving `200` still leave the second request blocked until `END_STREAM`. A guard refusal preserves the pending send without assigning a stream or ticket.
+- If output ends before the second request opens, its write fails with `zh2.ErrClosed` while the first can still receive `204`. A later connection close preserves a completed response or a reset, even with reset code zero.
+- With one command slot, the [server](../urex/route_test.go) sends the GET response headers and body once each. Reset or lost permission stops pending work.
+- The [shutdown tests](../urex/binding_test.go) reject an old endpoint after core reuse. A retained loan survives `urex.ErrDrainTimeout`. Returning it lets the next `Shutdown` finish.
+
+## Contributor checks
 
 ```sh
 go test -count=1 -timeout=120s . ./route ./internal/slots
 ```
 
-On Linux 6.18 or later with `io_uring` and loopback, [run the health check](../README.md#run-the-health-check). The [server test](../examples/health/main_linux_test.go) runs the native HEAD probe and checks both routes with Go’s HTTP/2 client.
-
-The [probe tests](../examples/health/probe_linux_test.go) hold the peer’s stream limit at zero, then open two slots and check that only one request arrives. If the peer opens a slot but sets the header list limit too low, the probe returns `zh2.ErrCapacity` without sending HEADERS. The tests also cover a refused TCP connection, cancellation while waiting and a reset after `200`.
-
-The [two-request test](../urex/response_session_test.go) checks that returning a ticket can free a command slot while the peer still limits the connection to one open stream.
-
-```sh
-go test -count=1 -timeout=120s -v ./examples/health
-go test -count=1 -timeout=120s -run '^TestNativeResponseSessions$/^peer_limit_after_ticket_return$' -v ./urex
-```
-
-Run the full suite on the same host.
+On the Linux host, run the full suite.
 
 ```sh
 go vet ./...
@@ -31,8 +57,6 @@ go test -count=1 -timeout=120s ./...
 go test -race -count=1 -timeout=120s ./...
 ```
 
-For parser changes, run the input fuzzer with `go test -timeout=120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s .`.
+For parser changes, run `go test -timeout=120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s .`.
 
-CI runs normal and race binaries on Linux/amd64 and Linux/arm64 with Go 1.27.x and the current stable Go release. The amd64 job on Go 1.27.x also collects coverage from each test package. The portable job cross-builds the Linux targets and the portable packages for Windows/amd64 and Darwin/arm64. [CI workflow](../.github/workflows/ci.yml) · [Performance checks](../docs/performance.md)
-
-The module consumer workflow installs the published release tag in two fresh Go module caches. The portable consumer sends a GET to a server core and checks the client preface, request target and ticket completion. A separate Linux runner verifies the native executable, starts the installed binding on a urex runtime, polls its driver after a wake and checks shutdown. You can also select an exact published version manually. [Module consumer workflow](../.github/workflows/consumer.yml)
+[CI and cross-builds](../.github/workflows/ci.yml) · [Published module checks](../.github/workflows/consumer.yml) · [Performance](../docs/performance.md)

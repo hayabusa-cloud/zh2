@@ -8,11 +8,11 @@ require (
 	code.hybscloud.com/iox v0.4.2
 	code.hybscloud.com/kont v0.2.1
 	code.hybscloud.com/sess v0.2.2
-	code.hybscloud.com/sock v0.3.5
+	code.hybscloud.com/sock v0.3.6
 	code.hybscloud.com/takt v0.3.1
 	code.hybscloud.com/tempo v0.1.2
-	code.hybscloud.com/urex v0.2.7
-	code.hybscloud.com/uring v0.1.3
+	code.hybscloud.com/urex v0.2.9
+	code.hybscloud.com/uring v0.1.4
 	code.hybscloud.com/zcall v0.4.6
 )
 

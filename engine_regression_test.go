@@ -389,15 +389,20 @@ func TestCoreOverlappingFieldSections(t *testing.T) {
 		t.Fatal(err)
 	}
 	pump(t, client, server, 20000)
+	// Reuse the caller's fields before either request reaches the wire.
+	fields := slices.Concat(requestFields, []zh2.Header{{Name: "x-field"}})
 	for _, v := range values[:2] {
-		fields := append(append([]zh2.Header(nil), requestFields...), zh2.Header{Name: "x-field", Value: v})
+		fields[len(fields)-1].Value = v
 		if _, _, err := client.Request(fields, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := initial.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}, {Name: "x-field", Value: values[2]}}, true); err != nil {
+	clear(fields)
+	reply := []zh2.Header{{Name: ":status", Value: "200"}, {Name: "x-field", Value: values[2]}}
+	if _, err := initial.SendHeaders(reply, true); err != nil {
 		t.Fatal(err)
 	}
+	clear(reply)
 	// Each receiver now holds the first fragment of its incoming field section
 	// while the local encoder still owes a CONTINUATION in the other direction.
 	if !transfer(t, client, server, 20000) || !transfer(t, server, client, 20000) || requests != 0 || replies != 0 {
