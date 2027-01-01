@@ -115,9 +115,15 @@ For a direct switch, call [`route.Opening`](../route) in `OnHeaders`. It returns
 
 Use `target.Form()` to distinguish a path, `OPTIONS *`, CONNECT to an authority, and Extended CONNECT with a protocol. `target.Authority()` reports the destination and whether it came from `:authority`, from `host`, or from neither. Choose the site for each opening. Have your service authenticate the caller and check permission before invoking the selected operation. `strings.Cut(target.RawPath(), "?")` splits off the query and preserves escaped separators, repeated slashes and an empty query.
 
-The [one-slot server test](../urex/route_test.go) runs the same GET directly and through a guarded session. A HEAD on another stream has taken the only command slot. After its ticket returns, the application driver can send the GET headers. If DATA still has to wait, keep the body and the full `StreamRef`. Retry DATA alone. On reset or loss of permission, discard any commands you have yet to submit. Continue returning tickets for accepted commands.
+In the [one-slot server test](../urex/route_test.go), HEAD takes the only command slot. Returning its ticket lets the application driver send the GET response headers. If `SendData` blocks, keep the body and the full `StreamRef`. When the headers ticket returns, recheck permission and retry only DATA.
 
-The binding wakes its HTTP/2 driver when command capacity returns. If a separate application driver owns a parked response, wake that driver as well. A ticket from a different stream on the same connection can supply the capacity it needs.
+The binding wakes its HTTP/2 driver when a slot opens. Wake your application driver too if it owns a pending reply. A ticket from any stream on that connection can free the slot.
+
+If the action needs the complete request, keep the `StreamRef` until `END_STREAM`. It can arrive on the opening headers, a DATA frame (even an empty one), or trailers. Recheck permission before running the action.
+
+If permission ends while the request is pending, call the application driver's `Wake` on the runtime owner. The driver can discard pending work and call `StreamRef.Reset` without waiting for more input or a free slot.
+
+Once `SendData` succeeds, the core owns the write. With zero stream credit, a peer reset can complete the ticket with `zh2.ErrStreamReset` before any DATA reaches the wire. In `OnComplete`, observe the result and return the ticket once, even if `OnReset` has already run.
 
 ### Two replies and one command slot
 
