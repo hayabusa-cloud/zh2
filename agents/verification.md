@@ -40,7 +40,8 @@ go test -count=1 -timeout=120s -v -run '^TestNative(ClientFilteredConnectAndGrac
 - The [health probe](../examples/health/probe_linux_test.go) sends one request when the peer raises the stream limit from zero to two. A reset after `200` fails the probe. A peer header limit below the request size yields `zh2.ErrCapacity` without sending HEADERS. The [server test](../examples/health/main_linux_test.go) checks both routes with Go’s HTTP/2 client.
 - With [two HEAD requests](../urex/response_session_test.go), returning the first ticket and receiving `200` still leave the second request blocked until `END_STREAM`. A guard refusal preserves the pending send without assigning a stream or ticket.
 - If output ends before the second request opens, its write fails with `zh2.ErrClosed` while the first can still receive `204`. A later connection close preserves a completed response or a reset, even with reset code zero.
-- With one command slot, the [server](../urex/route_test.go) sends the GET response headers and body once each. Reset or lost permission stops pending work.
+- The [one-slot server](../urex/route_test.go) waits for GET to end on trailers or an empty DATA frame. Both direct and session handlers ignore nonfinal DATA and answer once. Revocation before activation prevents the reply. Revocation after the response headers complete replaces DATA with `RST_STREAM(CANCEL)`.
+- If the peer resets GET after DATA admission with zero stream credit, the server returns all three tickets. The DATA result reports `zh2.ErrStreamReset` and zero bytes written.
 - The [shutdown tests](../urex/binding_test.go) reject an old endpoint after core reuse. A retained loan survives `urex.ErrDrainTimeout`. Returning it lets the next `Shutdown` finish.
 
 ## Contributor checks

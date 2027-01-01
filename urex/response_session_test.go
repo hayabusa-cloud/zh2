@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
@@ -886,21 +886,22 @@ func (p *headPair) checkAbandon(t *testing.T, i int) {
 	}
 }
 
-func deniedHeadWait(t *testing.T, wait *kont.Suspension[*headReply]) {
+func hasGrant(granted bool) bool { return granted }
+
+func deniedHeadWait(t *testing.T, wait *kont.Suspension[*headReply]) step.View[bool, *headReply] {
 	t.Helper()
-	permit := cove.ExprAtom(func(granted bool) bool { return granted })
-	if view, ok := cove.CheckSuspensionExpr(false, wait, permit); ok || view.Suspension != nil {
-		t.Fatal("denied application wait was available for dispatch")
+	view := step.Observe(false, wait)
+	if view.Completed() || view.PendingIf(hasGrant) || view.Suspension != wait {
+		t.Fatal("denial must preserve the pending wait without authorizing dispatch")
 	}
+	return view
 }
 
-func permittedHeadWait(t *testing.T, wait *kont.Suspension[*headReply]) cove.SuspensionView[bool, *headReply] {
+func permittedHeadWait(t *testing.T, wait *kont.Suspension[*headReply]) step.View[bool, *headReply] {
 	t.Helper()
-	deniedHeadWait(t, wait)
-	permit := cove.ExprAtom(func(granted bool) bool { return granted })
-	view, ok := cove.CheckSuspensionExpr(true, wait, permit)
-	if !ok {
-		t.Fatal("authorized wait refused")
+	view := deniedHeadWait(t, wait).WithContext(true)
+	if !view.PendingIf(hasGrant) || view.Suspension != wait {
+		t.Fatal("new grant must authorize the same wait")
 	}
 	return view
 }
