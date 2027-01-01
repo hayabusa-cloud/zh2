@@ -29,7 +29,9 @@ In the [HEAD example](../urex/response_session_test.go), `/left` takes the only 
 
 If `SendHeaders` succeeds and `SendData` blocks, keep the `StreamRef` and body. [Wake the application driver](../urex/route_test.go) when a ticket returns, even on another stream. Recheck permission and retry only `SendData`.
 
-If permission ends while a request waits for input or capacity, wake the application driver on the runtime owner. Drop pending retries and reset the stream. In `OnComplete`, return each accepted command’s ticket once, including when the result is `zh2.ErrStreamReset`.
+If permission ends while a request waits for input or capacity, wake the application driver on the runtime owner. Discard pending work before resetting the stream.
+
+In `OnReset`, discard any pending receive or unsent reply for that `StreamRef`. In `OnComplete`, return each accepted command’s ticket once, even if the result is `zh2.ErrStreamReset`.
 
 For CONNECT, use `end=false` to keep your send direction open. The server can queue tunnel DATA after admitting its 2xx headers. The client waits for validated 2xx headers.
 

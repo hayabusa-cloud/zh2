@@ -123,6 +123,8 @@ If the action needs the complete request, keep the `StreamRef` until `END_STREAM
 
 If permission ends while the request is pending, call the application driver's `Wake` on the runtime owner. The driver can discard pending work and call `StreamRef.Reset` without waiting for more input or a free slot.
 
+If the peer resets the stream, use `OnReset` to discard any pending receive or unsent reply for the matching `StreamRef`. Do this even if permission still holds.
+
 Once `SendData` succeeds, the core owns the write. With zero stream credit, a peer reset can complete the ticket with `zh2.ErrStreamReset` before any DATA reaches the wire. In `OnComplete`, observe the result and return the ticket once, even if `OnReset` has already run.
 
 ### Two replies and one command slot
